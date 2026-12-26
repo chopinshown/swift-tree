@@ -33,3 +33,19 @@ fn benchmark_rejects_multiple_directories() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Usage"));
 }
+
+#[test]
+fn version_flags_print_package_version_without_opening_a_repository() {
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_swiftree"))
+            .current_dir(std::env::temp_dir())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            concat!("Swiftree ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+        );
+    }
+}

@@ -30,6 +30,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const APP_TITLE: &str = concat!("SWIFTREE v", env!("CARGO_PKG_VERSION"));
+
 fn move_selection(pos: usize, len: usize, key: KeyEvent) -> usize {
     let step = if key.modifiers.contains(Mod::SHIFT) {
         10
@@ -316,7 +318,7 @@ impl View {
             ""
         };
         let title = format!(
-            " SWIFTREE  /  {}  /  {}  /  {mode}  /  {} visible  {} selected  {state}",
+            " {APP_TITLE}  /  {}  /  {}  /  {mode}  /  {} visible  {} selected  {state}",
             self.repo_label,
             self.head,
             self.active.rows.len(),
@@ -1016,8 +1018,11 @@ fn main() -> Result<()> {
             options = false;
         } else if options && arg == "--bench" {
             benchmark = true;
+        } else if options && (arg == "--version" || arg == "-V") {
+            println!("Swiftree {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
         } else if options && (arg == "--help" || arg == "-h") {
-            println!("{USAGE}\nOpen Git worktrees, defaulting to the current repository or the recent list.\no  open and recent    n  open path    1-9  switch    Ctrl+W  close");
+            println!("{APP_TITLE}\n{USAGE}\n       gtui --version | -V\nOpen Git worktrees, defaulting to the current repository or the recent list.\no  open and recent    n  open path    1-9  switch    Ctrl+W  close");
             return Ok(());
         } else if options && arg.as_encoded_bytes().starts_with(b"-") {
             return Err(format!(
@@ -1094,6 +1099,7 @@ mod pane_tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect();
+            assert!(screen.contains(APP_TITLE));
             assert!(screen.contains("Staged (3)"));
             assert!(screen.contains("pending.rs"));
             assert!(screen.contains("README.md"));

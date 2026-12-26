@@ -315,9 +315,12 @@ impl Browser {
             ),
         };
         f.render_widget(
-            Paragraph::new(format!(" SWIFTREE / {repo_label} / {head} / {title}"))
-                .black()
-                .on_cyan(),
+            Paragraph::new(format!(
+                " {} / {repo_label} / {head} / {title}",
+                crate::APP_TITLE
+            ))
+            .black()
+            .on_cyan(),
             top,
         );
         if !self.full {

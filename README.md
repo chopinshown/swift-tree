@@ -29,6 +29,7 @@ gtui                    # Open the current repository or show recent repositorie
 gtui ~/Case/my-repo     # Open a specific repository
 gtui "../my repo/src"   # Find the repository root from a subdirectory
 gtui -- -repo           # Open a directory whose name starts with a dash
+gtui --version          # Print the installed version (also -V)
 gtui --help             # Show command-line usage
 ```
 
@@ -66,7 +67,7 @@ Swiftree saves up to 20 distinct worktree paths locally in `$XDG_STATE_HOME/swif
 
 ## Review changes
 
-The header shows the repository number, name, and current branch. **Worktree** lists unstaged changes in the upper left. **Staged** lists changes ready to commit below it. The staged file count includes files inside collapsed folders.
+The header shows the Swiftree version, repository number, name, and current branch. **Worktree** lists unstaged changes in the upper left. **Staged** lists changes ready to commit below it. The staged file count includes files inside collapsed folders.
 
 Press `Tab` or click a tree to focus it. The ▶ marker identifies the active tree. Each tree remembers its cursor and expanded folders. A partially staged file appears in both trees. Select it in Worktree to see what remains unstaged or in Staged to see what the next commit will include.
 

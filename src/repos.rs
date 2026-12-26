@@ -202,7 +202,8 @@ impl Picker {
             return input.draw(f);
         }
         let header = format!(
-            " Open repositories · {}    Recent · {}",
+            " {} / Open repositories · {}    Recent · {}",
+            crate::APP_TITLE,
             paths.len(),
             self.recent.len()
         );
