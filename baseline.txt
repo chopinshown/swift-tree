@@ -1,0 +1,23 @@
+git version 2.50.1 (Apple Git-155)
+
+nested
+tracked records 0 ms [21.13, 14.51, 14.79, 14.18, 14.38] median 14.51
+grouped records 1 ms [13.57, 12.1, 12.75, 13.73, 13.4] median 13.4
+all records 100000 ms [249.04, 141.39, 131.76, 127.93, 133.46] median 133.46
+stage records 0 ms [70289.6] median 70289.6
+staged records 100000 ms [344.47, 217.87, 162.52, 151.82, 151.85] median 162.52
+unstage records 0 ms [95.49] median 95.49
+flat
+tracked records 0 ms [15.29, 13.45, 11.64, 11.26, 12.82] median 12.82
+grouped records 1 ms [11.01, 11.25, 11.72, 11.54, 11.43] median 11.43
+all records 100000 ms [104.44, 103.24, 102.18, 107.82, 106.51] median 104.44
+stage records 0 ms [70383.54] median 70383.54
+staged records 100000 ms [519.73, 222.64, 147.55, 151.5, 150.56] median 151.5
+unstage records 0 ms [94.74] median 94.74
+mixed
+tracked records 0 ms [129.96, 17.71, 17.05, 17.21, 16.92] median 17.21
+grouped records 100000 ms [144.14, 122.12, 120.08, 122.85, 119.27] median 122.12
+all records 100000 ms [139.0, 139.02, 137.2, 145.89, 143.38] median 139.02
+stage records 0 ms [66956.93] median 66956.93
+staged records 100000 ms [234.08, 187.18, 182.13, 165.9, 166.28] median 182.13
+unstage records 0 ms [100.75] median 100.75
