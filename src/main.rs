@@ -5,6 +5,7 @@ mod finder;
 mod git;
 mod pane;
 mod pointer;
+mod repos;
 use pane::Pane;
 mod selection;
 mod tree;
@@ -62,6 +63,9 @@ enum Confirmation {
 
 #[derive(Default)]
 struct View {
+    repo: PathBuf,
+    repo_label: String,
+    history: Vec<(tree::Expanded, bool, Option<PathBuf>)>,
     head: String,
     browser: Option<Browser>,
     selection: Selection,
@@ -85,16 +89,18 @@ impl View {
             Action::Close => self.browser = None,
             Action::Load(source) => {
                 self.loading = true;
+                let repo = self.repo.clone();
                 thread::spawn(move || {
-                    let result = browse::list(&source);
+                    let result = browse::list(&repo, &source);
                     let _ = send.send(Reply::Entries(source, result));
                 });
             }
             Action::Run(operation) => {
                 self.browser = None;
                 self.writing = true;
+                let repo = self.repo.clone();
                 thread::spawn(move || {
-                    let _ = send.send(Reply::Operation(browse::execute(operation)));
+                    let _ = send.send(Reply::Operation(browse::execute(&repo, operation)));
                 });
             }
         }
@@ -148,10 +154,11 @@ impl View {
         }
         let (send, staged) = (tx.clone(), self.staged);
         self.writing = true;
+        let repo = self.repo.clone();
         thread::spawn(move || {
             let result = match action {
-                Confirmation::Change(items) => Ok(git::change_many(&items, staged)),
-                Confirmation::Discard(items, plan) => git::discard(&items, &plan),
+                Confirmation::Change(items) => Ok(git::change_many(&repo, &items, staged)),
+                Confirmation::Discard(items, plan) => git::discard(&repo, &items, &plan),
             };
             let _ = send.send(Reply::Batch(result));
         });
@@ -181,8 +188,9 @@ impl View {
         } else {
             let (send, path, staged) = (tx.clone(), item.path.clone(), self.staged);
             self.loading = true;
+            let repo = self.repo.clone();
             thread::spawn(move || {
-                let _ = send.send(Reply::Children(git::scan(&path, staged)));
+                let _ = send.send(Reply::Children(git::scan(&repo, &path, staged)));
             });
         }
     }
@@ -262,6 +270,8 @@ impl View {
     fn draw(&self, f: &mut Frame) {
         if self.help {
             let guide = [
+                " o · n · 1–9   Repositories · Open path · Switch by number",
+                " Ctrl+W        Close repository (last one quits)",
                 " b · g · s     Local branches · Commit history · Stashes",
                 " / or Ctrl+P   Find changed files in this view",
                 " ↑/↓ · Enter   Select a match and jump",
@@ -290,7 +300,7 @@ impl View {
             return;
         }
         if let Some(browser) = &self.browser {
-            return browser.draw(f, &self.head);
+            return browser.draw(f, &self.repo_label, &self.head);
         }
         if let Some(finder) = &self.finder {
             return finder.draw(f);
@@ -306,7 +316,8 @@ impl View {
             ""
         };
         let title = format!(
-            " SWIFTREE  /  {}  /  {mode}  /  {} visible  {} selected  {state}",
+            " SWIFTREE  /  {}  /  {}  /  {mode}  /  {} visible  {} selected  {state}",
+            self.repo_label,
             self.head,
             self.active.rows.len(),
             self.selection.len()
@@ -392,7 +403,7 @@ impl View {
                 self.selection.len()
             )
         } else {
-            " ? help · b branches · g log · s stash · / find · Space stage/unstage · c commit · q quit".into()
+            " o repos · b branches · g log · s stash · / find · Space stage/unstage · c commit · ? help · q quit".into()
         };
         let bar = Paragraph::new(hint);
         let visual = self.selection.visual() && self.confirm.is_none() && self.message.is_none();
@@ -417,15 +428,41 @@ enum Reply {
     Plan(Vec<Item>, Result<Vec<Item>>),
     Batch(Result<git::Batch>),
 }
-fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+fn ui(term: &mut ratatui::DefaultTerminal, roots: Vec<PathBuf>) -> io::Result<()> {
+    let mut workspace = repos::Workspace::new(roots);
+    loop {
+        let (view, paths, index) = workspace.current();
+        view.repo_label = format!("{}/{} {}", index + 1, paths.len(), git::label(&view.repo));
+        let action = session(term, view, &paths, index)?;
+        // Retain only the cursor path and expanded folders for inactive trees.
+        for pane in [&mut view.active, &mut view.other] {
+            pane.rows = pane.rows.get(pane.pos).cloned().into_iter().collect();
+            pane.pos = 0;
+        }
+        view.diff = Vec::new();
+        view.selection = Selection::default();
+        view.status.clear();
+        if !workspace.apply(action) {
+            return Ok(());
+        }
+    }
+}
+
+// A fresh channel per activation keeps old background reads out of the new view.
+fn session(
+    term: &mut ratatui::DefaultTerminal,
+    v: &mut View,
+    paths: &[PathBuf],
+    index: usize,
+) -> io::Result<repos::Action> {
     let (tx, rx) = mpsc::channel();
-    let mut v = View::default();
+    let mut picker: Option<repos::Picker> = None;
     let (mut refresh, mut dirty, mut generation) = (true, true, 0u64);
     let mut pending = None;
     let mut reading = false;
     let mut search_id = 0;
     let mut jump = None;
-    let mut history = Vec::new();
+
     loop {
         if refresh && !v.loading && !v.writing {
             refresh = false;
@@ -441,10 +478,11 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                 v.other.expanded.clone(),
                 v.staged,
             );
+            let repo = v.repo.clone();
             thread::spawn(move || {
-                let current = tree::scan(&open, stage);
-                let opposite = tree::scan(&other, !stage);
-                let _ = send.send(Reply::List(current, opposite, browse::head()));
+                let current = tree::scan(&repo, &open, stage);
+                let opposite = tree::scan(&repo, &other, !stage);
+                let _ = send.send(Reply::List(current, opposite, browse::head(&repo)));
             });
             dirty = true;
         }
@@ -501,7 +539,7 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             .to_owned()
                     });
                     v.selection = Selection::default();
-                    history.clear();
+                    v.history.clear();
                     refresh = true;
                 }
                 Reply::List(current, opposite, head) => {
@@ -561,7 +599,7 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             if finder.ready && finder.submitted {
                 finder.submitted = false;
                 if let Some(path) = finder.selected() {
-                    history.push((
+                    v.history.push((
                         v.active.expanded.clone(),
                         v.staged,
                         v.item().map(|i| i.path.clone()),
@@ -577,10 +615,13 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             continue;
         }
         if let Some(browser) = &mut v.browser {
-            dirty |= browser.poll();
+            dirty |= browser.poll(&v.repo);
         }
         if dirty {
-            term.draw(|f| v.draw(f))?;
+            term.draw(|f| match &picker {
+                Some(menu) => menu.draw(f, paths, index),
+                None => v.draw(f),
+            })?;
             dirty = false;
         }
         // Leave keystrokes queued until the new tree can handle them in order.
@@ -614,8 +655,25 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             | MouseEventKind::ScrollDown
                     ) =>
                 {
-                    v.mouse(mouse, term.get_frame().area(), &tx);
                     dirty = true;
+                    let area = term.get_frame().area();
+                    if let Some(menu) = &mut picker {
+                        if let Some(action) = menu.mouse(mouse, area, paths.len()) {
+                            return Ok(action);
+                        }
+                    } else if mouse.row == 0
+                        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && !v.writing
+                        && !v.help
+                        && v.browser.is_none()
+                        && v.finder.is_none()
+                        && v.message.is_none()
+                        && v.confirm.is_none()
+                    {
+                        picker = Some(repos::Picker::new(index, false));
+                    } else {
+                        v.mouse(mouse, area, &tx);
+                    }
                 }
                 Event::Key(key) => {
                     dirty = true;
@@ -628,6 +686,14 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                         } else {
                             continue;
                         }
+                    }
+                    if let Some(menu) = &mut picker {
+                        if menu.dismiss(key) {
+                            picker = None;
+                        } else if let Some(action) = menu.input(key, paths.len()) {
+                            return Ok(action);
+                        }
+                        continue;
                     }
                     if v.help {
                         if matches!(key.code, K::Esc | K::Char('?')) {
@@ -661,8 +727,9 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                                 let msg = v.message.take().unwrap();
                                 v.writing = true;
                                 let send = tx.clone();
+                                let repo = v.repo.clone();
                                 thread::spawn(move || {
-                                    let _ = send.send(Reply::Write(git::commit(&msg)));
+                                    let _ = send.send(Reply::Write(git::commit(&repo, &msg)));
                                 });
                             }
                             _ => {}
@@ -696,6 +763,18 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                         K::End => v.active.pos = v.active.rows.len().saturating_sub(1),
                         _ if v.writing => v.status = "Waiting for Git".into(),
                         K::Esc => v.selection = Selection::default(),
+                        K::Char('o' | 'n') if key.modifiers.is_empty() => {
+                            picker = Some(repos::Picker::new(index, key.code == K::Char('n')));
+                        }
+                        K::Char('w') if key.modifiers.contains(Mod::CONTROL) => {
+                            return Ok(repos::Action::Close(index));
+                        }
+                        K::Char(c @ '1'..='9') if key.modifiers.is_empty() => {
+                            let target = c as usize - '1' as usize;
+                            if target < paths.len() && target != index {
+                                return Ok(repos::Action::Switch(target));
+                            }
+                        }
                         K::Char('v') if key.modifiers.is_empty() => {
                             v.selection.toggle_visual(&v.active.rows, v.active.pos)
                         }
@@ -721,7 +800,7 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             &tx,
                         ),
                         K::Char('o') if key.modifiers.contains(Mod::CONTROL) => {
-                            if let Some((base, staged, selected)) = history.pop() {
+                            if let Some((base, staged, selected)) = v.history.pop() {
                                 v.focus(staged);
                                 v.active.expanded = base;
                                 jump = selected;
@@ -762,8 +841,9 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             search_id += 1;
                             v.finder = Some(Finder::default());
                             let (send, staged, id) = (tx.clone(), v.staged, search_id);
+                            let repo = v.repo.clone();
                             thread::spawn(move || {
-                                let result = git::changed_paths(staged).map(Finder::new);
+                                let result = git::changed_paths(&repo, staged).map(Finder::new);
                                 let _ = send.send(Reply::Files(id, result));
                             });
                         }
@@ -799,8 +879,9 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                                 if !items.is_empty() {
                                     v.loading = true;
                                     let send = tx.clone();
+                                    let repo = v.repo.clone();
                                     thread::spawn(move || {
-                                        let plan = git::discard_plan(&items);
+                                        let plan = git::discard_plan(&repo, &items);
                                         let _ = send.send(Reply::Plan(items, plan));
                                     });
                                 }
@@ -841,16 +922,17 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             if let Some(item) = v.item().cloned() {
                 reading = true;
                 let (send, stage, id) = (tx.clone(), v.staged, generation);
+                let repo = v.repo.clone();
                 thread::spawn(move || {
-                    let _ = send.send(Reply::Preview(id, git::preview(&item, stage)));
+                    let _ = send.send(Reply::Preview(id, git::preview(&repo, &item, stage)));
                 });
             }
         }
     }
-    Ok(())
+    Ok(repos::Action::Quit)
 }
 
-fn bench() -> Result<()> {
+fn bench(repo: &std::path::Path) -> Result<()> {
     let mut term = Terminal::new(TestBackend::new(120, 40)).map_err(|e| e.to_string())?;
     for staged in [false, true] {
         let mut v = View {
@@ -860,7 +942,7 @@ fn bench() -> Result<()> {
         let mut base = PathBuf::new();
         for _ in 0..4 {
             let t = Instant::now();
-            let rows = git::scan(&base, staged)?;
+            let rows = git::scan(repo, &base, staged)?;
             v.active.update(Ok(rows), staged);
             let load = t.elapsed();
             if v.active.rows.is_empty() {
@@ -900,8 +982,8 @@ impl Drop for MouseCapture {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "Usage: gtui [--bench] [--] [DIRECTORY]";
-    let mut directory = None;
+    const USAGE: &str = "Usage: gtui [--] [DIRECTORY ...]\n       gtui --bench [--] [DIRECTORY]";
+    let mut directories = Vec::new();
     let mut benchmark = false;
     let mut options = true;
     for arg in std::env::args_os().skip(1) {
@@ -910,31 +992,31 @@ fn main() -> Result<()> {
         } else if options && arg == "--bench" {
             benchmark = true;
         } else if options && (arg == "--help" || arg == "-h") {
-            println!("{USAGE}\nOpen the Git repository containing DIRECTORY (default: current directory).");
+            println!("{USAGE}\nOpen one or more Git worktrees (default: current directory).\no  repositories    n  open path    1-9  switch    Ctrl+W  close");
             return Ok(());
         } else if options && arg.as_encoded_bytes().starts_with(b"-") {
             return Err(format!(
                 "Unknown option: {}. {USAGE}",
                 arg.to_string_lossy()
             ));
-        } else if directory.is_some() {
-            return Err(USAGE.into());
         } else {
-            directory = Some(PathBuf::from(arg));
+            directories.push(PathBuf::from(arg));
         }
     }
-    if let Some(path) = directory {
-        std::env::set_current_dir(&path)
-            .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    if benchmark && directories.len() > 1 {
+        return Err(USAGE.into());
     }
-    std::env::set_current_dir(git::root()?).map_err(|e| e.to_string())?;
+    if directories.is_empty() {
+        directories.push(PathBuf::from("."));
+    }
+    let roots = repos::roots(&directories)?;
     if benchmark {
-        return bench();
+        return bench(&roots[0]);
     }
     let mut terminal = ratatui::init();
     let result = {
         let _capture = MouseCapture;
-        execute!(io::stdout(), EnableMouseCapture).and_then(|_| ui(&mut terminal))
+        execute!(io::stdout(), EnableMouseCapture).and_then(|_| ui(&mut terminal, roots))
     };
     ratatui::restore();
     result.map_err(|e| e.to_string())

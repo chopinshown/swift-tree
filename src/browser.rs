@@ -83,7 +83,7 @@ impl Browser {
     }
 
     // Limit background work to one preview even during rapid navigation.
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self, repo: &std::path::Path) -> bool {
         let mut dirty = false;
         if let Some((pos, rx)) = &self.reading {
             match rx.try_recv() {
@@ -104,8 +104,9 @@ impl Browser {
             let (tx, rx) = mpsc::channel();
             let entry = self.rows[self.pos].clone();
             let stash = matches!(self.source, Source::Stashes);
+            let repo = repo.to_path_buf();
             thread::spawn(move || {
-                let _ = tx.send(browse::preview(&entry, stash));
+                let _ = tx.send(browse::preview(&repo, &entry, stash));
             });
             self.reading = Some((self.pos, rx));
         }
@@ -296,7 +297,7 @@ impl Browser {
         }
     }
 
-    pub fn draw(&self, f: &mut Frame, head: &str) {
+    pub fn draw(&self, f: &mut Frame, repo_label: &str, head: &str) {
         let [top, body, bottom] = pointer::sections(f.area());
         let [left, right] = self.panes(body);
         let (title, hint) = match &self.source {
@@ -314,7 +315,7 @@ impl Browser {
             ),
         };
         f.render_widget(
-            Paragraph::new(format!(" SWIFTREE / {head} / {title}"))
+            Paragraph::new(format!(" SWIFTREE / {repo_label} / {head} / {title}"))
                 .black()
                 .on_cyan(),
             top,

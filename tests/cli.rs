@@ -25,7 +25,7 @@ fn open_repository_from_relative_subdirectory() {
 }
 
 #[test]
-fn reject_multiple_directories() {
+fn benchmark_rejects_multiple_directories() {
     let output = Command::new(env!("CARGO_BIN_EXE_swiftree"))
         .args(["--bench", ".", "."])
         .output()

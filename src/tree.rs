@@ -14,9 +14,9 @@ pub fn reveal(expanded: &mut Expanded, target: &Path) {
     );
 }
 
-pub fn scan(expanded: &Expanded, staged: bool) -> Result<Vec<Item>> {
-    flatten(git::scan(Path::new(""), staged)?, expanded, |path| {
-        git::scan(path, staged)
+pub fn scan(repo: &Path, expanded: &Expanded, staged: bool) -> Result<Vec<Item>> {
+    flatten(git::scan(repo, Path::new(""), staged)?, expanded, |path| {
+        git::scan(repo, path, staged)
     })
 }
 

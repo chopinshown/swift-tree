@@ -32,9 +32,30 @@ gtui -- -repo           # Open a directory whose name starts with a dash
 gtui --help             # Show command-line usage
 ```
 
+## Open and switch repositories
+
+Pass multiple directories to open them in one session. The first repository becomes active.
+
+```sh
+gtui ~/Case/api ~/Case/client "../shared tools"
+```
+
+| Key | Action |
+| --- | --- |
+| `o` or click the main header | List open repositories and their full paths |
+| `n` | Open a local path from the main screen or repository list |
+| `1`–`9` | Switch directly to a numbered repository |
+| `Ctrl+W` | Close the active repository |
+| `w` in the repository list | Close the highlighted repository |
+| `q` on the main screen | Quit the entire session |
+
+In the list, use `↑` / `↓` or `j` / `k` and press `Enter`, or click a repository to switch. When entering a path, type spaces without quotes. Relative paths use the directory where you launched Swiftree. You can also use `~/`. Press `Ctrl+U` to clear the input or `Esc` to cancel.
+
+Opening a subdirectory of an open worktree focuses that entry. Linked worktrees have separate entries. Switching refreshes both trees and restores the active pane, cursor paths, and expanded folders. Multi-selection marks clear when switching. Closing a repository leaves its files and Git index untouched. Closing the last repository exits Swiftree. The repository list lasts for the current session only.
+
 ## Review changes
 
-The header shows the current branch. **Worktree** lists unstaged changes in the upper left. **Staged** lists changes ready to commit below it. The staged file count includes files inside collapsed folders.
+The header shows the repository number, name, and current branch. **Worktree** lists unstaged changes in the upper left. **Staged** lists changes ready to commit below it. The staged file count includes files inside collapsed folders.
 
 Press `Tab` or click a tree to focus it. The ▶ marker identifies the active tree. Each tree remembers its cursor and expanded folders. A partially staged file appears in both trees. Select it in Worktree to see what remains unstaged or in Staged to see what the next commit will include.
 
