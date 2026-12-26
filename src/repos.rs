@@ -1,4 +1,5 @@
 mod completion;
+pub mod recent;
 use crate::{git, move_selection, pointer, View};
 use completion::PathInput;
 use crossterm::event::{KeyCode as K, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -92,14 +93,24 @@ impl Workspace {
 }
 
 pub struct Picker {
+    recent: Vec<PathBuf>,
+    status: String,
     pos: usize,
     input: Option<PathInput>,
     viewport: pointer::Viewport,
 }
 
 impl Picker {
-    pub fn new(current: usize, open: bool) -> Self {
+    pub fn new(current: usize, open: bool, paths: &[PathBuf]) -> Self {
+        let mut status = String::new();
+        let mut recent = recent::list().unwrap_or_else(|err| {
+            status = format!(" Cannot read recent repositories: {err}");
+            Vec::new()
+        });
+        recent.retain(|path| !paths.contains(path));
         Self {
+            recent,
+            status,
             pos: current,
             input: open.then(PathInput::new),
             viewport: Default::default(),
@@ -114,7 +125,24 @@ impl Picker {
         self.input.as_ref().is_some_and(PathInput::busy)
     }
 
-    pub fn input(&mut self, key: KeyEvent, count: usize) -> Option<Action> {
+    fn activate(&mut self, open: usize) -> Option<Action> {
+        if self.pos < open {
+            return Some(Action::Switch(self.pos));
+        }
+        let path = self.recent.get(self.pos - open)?;
+        match git::root(path) {
+            Ok(root) if root == *path => Some(Action::Open(root)),
+            _ => {
+                // Never silently open a parent repository if this worktree was removed.
+                self.status = " Worktree unavailable · x forget · n open a different path".into();
+                None
+            }
+        }
+    }
+
+    pub fn input(&mut self, key: KeyEvent, open: usize) -> Option<Action> {
+        self.status.clear();
+        let count = open + self.recent.len();
         if let Some(input) = &mut self.input {
             if key.code == K::Esc {
                 self.input = None;
@@ -125,12 +153,22 @@ impl Picker {
         self.viewport.reset();
         match key.code {
             K::Up | K::Down => self.pos = move_selection(self.pos, count, key),
-            K::Char('j') => self.pos = (self.pos + 1).min(count - 1),
+            K::Char('j') => self.pos = (self.pos + 1).min(count.saturating_sub(1)),
             K::Char('k') => self.pos = self.pos.saturating_sub(1),
             K::Char('n') => self.input = Some(PathInput::new()),
-            K::Enter => return Some(Action::Switch(self.pos)),
-            K::Char('w') => return Some(Action::Close(self.pos)),
-            K::Char(c @ '1'..='9') if (c as usize - '0' as usize) <= count => {
+            K::Enter => return self.activate(open),
+            K::Char('w') if self.pos < open => return Some(Action::Close(self.pos)),
+            K::Char('x') if self.pos >= open && self.pos < count => {
+                let index = self.pos - open;
+                match recent::forget(&self.recent[index]) {
+                    Ok(()) => {
+                        self.recent.remove(index);
+                        self.pos = self.pos.min(count.saturating_sub(2));
+                    }
+                    Err(err) => self.status = format!(" Cannot update recent repositories: {err}"),
+                }
+            }
+            K::Char(c @ '1'..='9') if (c as usize - '0' as usize) <= open => {
                 return Some(Action::Switch(c as usize - '1' as usize))
             }
             _ => {}
@@ -148,8 +186,14 @@ impl Picker {
             input.mouse(mouse, body);
             return None;
         }
-        self.pos = self.viewport.select(mouse, body, self.pos, count)?;
-        (mouse.kind == MouseEventKind::Down(MouseButton::Left)).then_some(Action::Switch(self.pos))
+        self.status.clear();
+        self.pos = self
+            .viewport
+            .select(mouse, body, self.pos, count + self.recent.len())?;
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            return self.activate(count);
+        }
+        None
     }
 
     pub fn draw(&self, f: &mut Frame, paths: &[PathBuf], active: usize) {
@@ -157,27 +201,34 @@ impl Picker {
         if let Some(input) = &self.input {
             return input.draw(f);
         }
-        let header = format!(" Open repositories · {}", paths.len());
+        let header = format!(
+            " Open repositories · {}    Recent · {}",
+            paths.len(),
+            self.recent.len()
+        );
         f.render_widget(Paragraph::new(header).black().on_cyan(), top);
         let height = body.height.saturating_sub(2) as usize;
-        let start = self.viewport.start(self.pos, paths.len(), height);
-        let lines: Vec<Line> = paths
+        let start = self
+            .viewport
+            .start(self.pos, paths.len() + self.recent.len(), height);
+        let mut lines: Vec<Line> = paths
             .iter()
+            .chain(&self.recent)
             .enumerate()
             .skip(start)
             .take(height)
             .map(|(i, path)| {
-                let marker = if i == active { "▶" } else { " " };
+                let marker = if i >= paths.len() {
+                    "  Recent".to_owned()
+                } else {
+                    format!(" {} {:>2}   ", if i == active { "▶" } else { " " }, i + 1)
+                };
                 let display: String = path
                     .to_string_lossy()
                     .chars()
                     .map(|c| if c.is_control() { '�' } else { c })
                     .collect();
-                let line = Line::from(format!(
-                    " {marker} {:>2}  {}   {display}",
-                    i + 1,
-                    git::label(path)
-                ));
+                let line = Line::from(format!("{marker}  {}   {display}", git::label(path)));
                 if i == self.pos {
                     line.black().on_cyan()
                 } else {
@@ -185,11 +236,20 @@ impl Picker {
                 }
             })
             .collect();
+        if paths.is_empty() && self.recent.is_empty() {
+            lines.push(" No recent repositories. Press n to open a local path.".into());
+        }
         f.render_widget(
             Paragraph::new(lines).block(Block::bordered().title(" Local worktrees ")),
             body,
         );
-        let hint = " ↑/↓ select · Enter switch · n open · w close · Esc back";
+        let hint = if !self.status.is_empty() {
+            &self.status
+        } else if self.pos < paths.len() {
+            " ↑/↓ select · Enter switch · n open · w close · Esc back"
+        } else {
+            " ↑/↓ select · Enter reopen · n open · x forget · Esc back"
+        };
         f.render_widget(Paragraph::new(hint).yellow(), bottom);
     }
 }

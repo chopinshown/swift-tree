@@ -428,12 +428,29 @@ enum Reply {
     Plan(Vec<Item>, Result<Vec<Item>>),
     Batch(Result<git::Batch>),
 }
-fn ui(term: &mut ratatui::DefaultTerminal, roots: Vec<PathBuf>) -> io::Result<()> {
+fn ui(term: &mut ratatui::DefaultTerminal, mut roots: Vec<PathBuf>) -> io::Result<()> {
+    if roots.is_empty() {
+        match session(term, &mut View::default(), &[], 0)? {
+            repos::Action::Open(root) => roots.push(root),
+            _ => return Ok(()),
+        }
+    }
+    let mut save = repos::recent::remember(&roots);
     let mut workspace = repos::Workspace::new(roots);
     loop {
         let (view, paths, index) = workspace.current();
         view.repo_label = format!("{}/{} {}", index + 1, paths.len(), git::label(&view.repo));
+        if let Err(error) = save {
+            view.status = format!("Cannot save recent repositories: {error}");
+        }
         let action = session(term, view, &paths, index)?;
+        save = match &action {
+            repos::Action::Open(path) => repos::recent::remember(std::slice::from_ref(path)),
+            repos::Action::Switch(target) => {
+                repos::recent::remember(std::slice::from_ref(&paths[*target]))
+            }
+            _ => Ok(()),
+        };
         // Retain only the cursor path and expanded folders for inactive trees.
         for pane in [&mut view.active, &mut view.other] {
             pane.rows = pane.rows.get(pane.pos).cloned().into_iter().collect();
@@ -456,8 +473,10 @@ fn session(
     index: usize,
 ) -> io::Result<repos::Action> {
     let (tx, rx) = mpsc::channel();
-    let mut picker: Option<repos::Picker> = None;
-    let (mut refresh, mut dirty, mut generation) = (true, true, 0u64);
+    let mut picker = paths
+        .is_empty()
+        .then(|| repos::Picker::new(index, false, paths));
+    let (mut refresh, mut dirty, mut generation) = (!paths.is_empty(), true, 0u64);
     let mut pending = None;
     let mut reading = false;
     let mut search_id = 0;
@@ -672,7 +691,7 @@ fn session(
                         && v.message.is_none()
                         && v.confirm.is_none()
                     {
-                        picker = Some(repos::Picker::new(index, false));
+                        picker = Some(repos::Picker::new(index, false, paths));
                     } else {
                         v.mouse(mouse, area, &tx);
                     }
@@ -691,6 +710,9 @@ fn session(
                     }
                     if let Some(menu) = &mut picker {
                         if menu.dismiss(key) {
+                            if paths.is_empty() {
+                                return Ok(repos::Action::Quit);
+                            }
                             picker = None;
                         } else if let Some(action) = menu.input(key, paths.len()) {
                             return Ok(action);
@@ -766,7 +788,8 @@ fn session(
                         _ if v.writing => v.status = "Waiting for Git".into(),
                         K::Esc => v.selection = Selection::default(),
                         K::Char('o' | 'n') if key.modifiers.is_empty() => {
-                            picker = Some(repos::Picker::new(index, key.code == K::Char('n')));
+                            picker =
+                                Some(repos::Picker::new(index, key.code == K::Char('n'), paths));
                         }
                         K::Char('w') if key.modifiers.contains(Mod::CONTROL) => {
                             return Ok(repos::Action::Close(index));
@@ -994,7 +1017,7 @@ fn main() -> Result<()> {
         } else if options && arg == "--bench" {
             benchmark = true;
         } else if options && (arg == "--help" || arg == "-h") {
-            println!("{USAGE}\nOpen one or more Git worktrees (default: current directory).\no  repositories    n  open path    1-9  switch    Ctrl+W  close");
+            println!("{USAGE}\nOpen Git worktrees, defaulting to the current repository or the recent list.\no  open and recent    n  open path    1-9  switch    Ctrl+W  close");
             return Ok(());
         } else if options && arg.as_encoded_bytes().starts_with(b"-") {
             return Err(format!(
@@ -1008,10 +1031,18 @@ fn main() -> Result<()> {
     if benchmark && directories.len() > 1 {
         return Err(USAGE.into());
     }
-    if directories.is_empty() {
-        directories.push(PathBuf::from("."));
-    }
-    let roots = repos::roots(&directories)?;
+    let roots = if directories.is_empty() {
+        use std::io::IsTerminal;
+        match git::root(std::path::Path::new(".")) {
+            Ok(root) => vec![root],
+            Err(_) if !benchmark && io::stdin().is_terminal() && io::stdout().is_terminal() => {
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        repos::roots(&directories)?
+    };
     if benchmark {
         return bench(&roots[0]);
     }

@@ -25,7 +25,7 @@ ln -s "$PWD/target/release/swiftree" ~/.local/bin/gtui
 The `swiftree` binary accepts the same arguments as `gtui`. Try it in a temporary repository first.
 
 ```sh
-gtui                    # Open the current repository
+gtui                    # Open the current repository or show recent repositories
 gtui ~/Case/my-repo     # Open a specific repository
 gtui "../my repo/src"   # Find the repository root from a subdirectory
 gtui -- -repo           # Open a directory whose name starts with a dash
@@ -42,11 +42,12 @@ gtui ~/Case/api ~/Case/client "../shared tools"
 
 | Key | Action |
 | --- | --- |
-| `o` or click the main header | List open repositories and their full paths |
+| `o` or click the main header | List open and recent repositories with their full paths |
 | `n` | Open a local path from the main screen or repository list |
 | `1`–`9` | Switch directly to a numbered repository |
 | `Ctrl+W` | Close the active repository |
-| `w` in the repository list | Close the highlighted repository |
+| `w` in the repository list | Close the highlighted open repository |
+| `x` on a recent entry | Forget the path without changing any files |
 | `q` on the main screen | Quit the entire session |
 
 In the list, use `↑` / `↓` or `j` / `k` and press `Enter`, or click a repository to switch. When entering a path, type spaces without quotes. Relative paths use the directory where you launched Swiftree. You can also use `~/`. Press `Ctrl+U` to clear the input or `Esc` to cancel.
@@ -55,7 +56,13 @@ The path prompt lists matching directories as you type. Press `Tab` to complete 
 
 For example, if `~/Case/` contains only one directory beginning with `swift`, type `~/Case/swift`, press `Tab`, then press `Enter`.
 
-Opening a subdirectory of an open worktree focuses that entry. Linked worktrees have separate entries. Switching refreshes both trees and restores the active pane, cursor paths, and expanded folders. Multi-selection marks clear when switching. Closing a repository leaves its files and Git index untouched. Closing the last repository exits Swiftree. The repository list lasts for the current session only.
+Opening a subdirectory of an open worktree focuses that entry. Linked worktrees have separate entries. Switching refreshes both trees and restores the active pane, cursor paths, and expanded folders. Multi-selection marks clear when switching. Closing a repository leaves its files and Git index untouched. Closing the last repository exits Swiftree. Swiftree starts each session with only the repositories you open.
+
+### Recent repositories
+
+Press `o` to see recent worktrees below the open ones, most recently used first. Click an entry or press `Enter` to reopen it. Running `gtui` interactively outside a Git repository opens this picker directly. If a repository has moved, press `x` to forget the old path and `n` to open the new one.
+
+Swiftree saves up to 20 distinct worktree paths locally in `$XDG_STATE_HOME/swiftree/recent`, defaulting to `~/.local/state/swiftree/recent`. Only paths are saved. Closing a repository keeps it in the recent list.
 
 ## Review changes
 
