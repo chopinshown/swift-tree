@@ -1,7 +1,7 @@
+mod completion;
 use crate::{git, move_selection, pointer, View};
-use crossterm::event::{
-    KeyCode as K, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use completion::PathInput;
+use crossterm::event::{KeyCode as K, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
     widgets::{Block, Paragraph},
@@ -15,12 +15,15 @@ pub enum Action {
     Quit,
 }
 
-pub fn resolve(path: &Path) -> git::Result<PathBuf> {
-    let expanded = match (path.strip_prefix("~"), std::env::var_os("HOME")) {
+fn expand_home(path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), std::env::var_os("HOME")) {
         (Ok(suffix), Some(home)) => PathBuf::from(home).join(suffix),
         _ => path.to_owned(),
-    };
-    git::root(&expanded).map_err(|e| format!("Cannot open {path:?}: {e}"))
+    }
+}
+
+pub fn resolve(path: &Path) -> git::Result<PathBuf> {
+    git::root(&expand_home(path)).map_err(|e| format!("Cannot open {path:?}: {e}"))
 }
 
 pub fn roots(directories: &[PathBuf]) -> git::Result<Vec<PathBuf>> {
@@ -90,8 +93,7 @@ impl Workspace {
 
 pub struct Picker {
     pos: usize,
-    input: Option<String>,
-    error: String,
+    input: Option<PathInput>,
     viewport: pointer::Viewport,
 }
 
@@ -99,42 +101,33 @@ impl Picker {
     pub fn new(current: usize, open: bool) -> Self {
         Self {
             pos: current,
-            input: open.then(String::new),
-            error: String::new(),
+            input: open.then(PathInput::new),
             viewport: Default::default(),
         }
     }
 
+    pub fn poll(&mut self) -> bool {
+        self.input.as_mut().is_some_and(|input| input.poll(false))
+    }
+
+    pub fn busy(&self) -> bool {
+        self.input.as_ref().is_some_and(PathInput::busy)
+    }
+
     pub fn input(&mut self, key: KeyEvent, count: usize) -> Option<Action> {
-        self.error.clear();
-        if let Some(path) = &mut self.input {
-            match key.code {
-                K::Esc => self.input = None,
-                K::Enter if !path.is_empty() => match resolve(Path::new(path)) {
-                    Ok(root) => return Some(Action::Open(root)),
-                    Err(e) => self.error = e,
-                },
-                K::Backspace => {
-                    path.pop();
-                }
-                K::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => path.clear(),
-                K::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    path.push(c)
-                }
-                _ => {}
+        if let Some(input) = &mut self.input {
+            if key.code == K::Esc {
+                self.input = None;
+                return None;
             }
-            return None;
+            return input.input(key);
         }
         self.viewport.reset();
         match key.code {
             K::Up | K::Down => self.pos = move_selection(self.pos, count, key),
             K::Char('j') => self.pos = (self.pos + 1).min(count - 1),
             K::Char('k') => self.pos = self.pos.saturating_sub(1),
-            K::Char('n') => self.input = Some(String::new()),
+            K::Char('n') => self.input = Some(PathInput::new()),
             K::Enter => return Some(Action::Switch(self.pos)),
             K::Char('w') => return Some(Action::Close(self.pos)),
             K::Char(c @ '1'..='9') if (c as usize - '0' as usize) <= count => {
@@ -150,21 +143,21 @@ impl Picker {
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, area: Rect, count: usize) -> Option<Action> {
-        if self.input.is_some() {
+        let [_, body, _] = pointer::sections(area);
+        if let Some(input) = &mut self.input {
+            input.mouse(mouse, body);
             return None;
         }
-        let [_, body, _] = pointer::sections(area);
         self.pos = self.viewport.select(mouse, body, self.pos, count)?;
         (mouse.kind == MouseEventKind::Down(MouseButton::Left)).then_some(Action::Switch(self.pos))
     }
 
     pub fn draw(&self, f: &mut Frame, paths: &[PathBuf], active: usize) {
         let [top, body, bottom] = pointer::sections(f.area());
-        let header = if let Some(path) = &self.input {
-            format!(" Open repository > {path}▏")
-        } else {
-            format!(" Open repositories · {}", paths.len())
-        };
+        if let Some(input) = &self.input {
+            return input.draw(f);
+        }
+        let header = format!(" Open repositories · {}", paths.len());
         f.render_widget(Paragraph::new(header).black().on_cyan(), top);
         let height = body.height.saturating_sub(2) as usize;
         let start = self.viewport.start(self.pos, paths.len(), height);
@@ -196,13 +189,7 @@ impl Picker {
             Paragraph::new(lines).block(Block::bordered().title(" Local worktrees ")),
             body,
         );
-        let hint = if !self.error.is_empty() {
-            self.error.as_str()
-        } else if self.input.is_some() {
-            " Enter open · Ctrl+U clear · Esc cancel · Paths relative to launch directory"
-        } else {
-            " ↑/↓ select · Enter switch · n open · w close · Esc back"
-        };
+        let hint = " ↑/↓ select · Enter switch · n open · w close · Esc back";
         f.render_widget(Paragraph::new(hint).yellow(), bottom);
     }
 }

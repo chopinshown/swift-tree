@@ -617,6 +617,7 @@ fn session(
         if let Some(browser) = &mut v.browser {
             dirty |= browser.poll(&v.repo);
         }
+        dirty |= picker.as_mut().is_some_and(repos::Picker::poll);
         if dirty {
             term.draw(|f| match &picker {
                 Some(menu) => menu.draw(f, paths, index),
@@ -631,7 +632,8 @@ fn session(
         }
         if !changed
             && event::poll(Duration::from_millis(
-                if v.browser.as_ref().is_some_and(Browser::busy)
+                if picker.as_ref().is_some_and(repos::Picker::busy)
+                    || v.browser.as_ref().is_some_and(Browser::busy)
                     || v.finder.as_ref().is_some_and(|f| !f.ready)
                     || reading
                     || pending.is_some()

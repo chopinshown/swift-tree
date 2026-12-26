@@ -51,6 +51,10 @@ gtui ~/Case/api ~/Case/client "../shared tools"
 
 In the list, use `↑` / `↓` or `j` / `k` and press `Enter`, or click a repository to switch. When entering a path, type spaces without quotes. Relative paths use the directory where you launched Swiftree. You can also use `~/`. Press `Ctrl+U` to clear the input or `Esc` to cancel.
 
+The path prompt lists matching directories as you type. Press `Tab` to complete a unique match or fill the shared prefix. If several directories match, use `↑` / `↓` to highlight one. Press `Tab` or click a suggestion to browse inside it, or press `Enter` to open it. Type a leading dot to show hidden directories.
+
+For example, if `~/Case/` contains only one directory beginning with `swift`, type `~/Case/swift`, press `Tab`, then press `Enter`.
+
 Opening a subdirectory of an open worktree focuses that entry. Linked worktrees have separate entries. Switching refreshes both trees and restores the active pane, cursor paths, and expanded folders. Multi-selection marks clear when switching. Closing a repository leaves its files and Git index untouched. Closing the last repository exits Swiftree. The repository list lasts for the current session only.
 
 ## Review changes
