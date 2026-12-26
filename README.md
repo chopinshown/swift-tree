@@ -1,81 +1,137 @@
 # Swiftree 0.1 · Git TUI
 
-Rust + Ratatui，目标平台 macOS / Linux。0.1.0 已在 macOS Apple Silicon 上通过发布构建、单元测试及终端交互测试。Linux 尚未验证。
-使用近期稳定版 Rust、Git 2.25+、Python 3。首次构建需要 crates.io 或对应的本地依赖缓存。
+Swiftree is a terminal interface for Git built with Rust and Ratatui. Browse changes in two directory trees, preview diffs, and stage files or entire folders. You can also manage local branches, review commit history, and work with stashes.
+
+Swiftree targets macOS and Linux. Version 0.1.0 passed release builds, unit tests, and interactive terminal tests on Apple Silicon Macs. Linux remains unverified.
+
+## Build and run
+
+Use a recent stable Rust toolchain and Git 2.25 or later. The benchmark script also requires Python 3. The first build needs access to crates.io or a local dependency cache.
+
+From the repository root, run the tests and build the release binary.
 
 ```sh
-cargo fmt
 cargo test
 cargo build --release
-python3 bench.py "$PWD/target/release/swiftree" | tee results.txt
 ```
 
-在项目根目录构建后，可用以下命令将 swiftree 设置为 gtui（需将 ~/.local/bin 加入 PATH）。
+To run Swiftree as `gtui` from any directory, make sure `~/.local/bin` is on your `PATH` and create a symlink.
 
 ```sh
 mkdir -p ~/.local/bin
 ln -s "$PWD/target/release/swiftree" ~/.local/bin/gtui
-gtui                    # 当前仓库
-gtui ~/Case/my-repo     # 指定仓库
-gtui "../my repo/src"   # 从子目录定位仓库根目录
-gtui --bench ../my-repo # 指定仓库进行性能测试
 ```
 
-直接运行 swiftree 也支持相同参数。路径以短横线开头时使用 `gtui -- -repo`。首次试用请用临时仓库。
-左侧上方的 Worktree 显示未暂存变更，下方的 Staged 显示已暂存变更及文件总数（包含折叠目录中的文件）。按 Tab 或单击切换焦点，▶ 指示当前区域。两个目录树分别保留光标和展开状态。右侧预览随焦点切换，同一文件可以同时在两处显示不同的差异。
+The `swiftree` binary accepts the same arguments as `gtui`. Try it in a temporary repository first.
 
-按 / 或 Ctrl+P 在当前视图（未暂存或已暂存）中跨目录查找文件。输入文件名或路径片段，支持忽略大小写的模糊匹配。用 ↑/↓ 选择，Enter 跳转并预览，Esc 取消。跳转后按 Ctrl+O 返回原位置。按 [ 或 ] 跳转到上一个或下一个差异块，按 ? 查看快捷键。
+```sh
+gtui                    # Open the current repository
+gtui ~/Case/my-repo     # Open a specific repository
+gtui "../my repo/src"   # Find the repository root from a subdirectory
+gtui -- -repo           # Open a directory whose name starts with a dash
+gtui --help             # Show command-line usage
+```
 
-变更以树形显示。在目录树和查找结果中，Shift+↑/↓ 一次移动 10 行，到首尾时停止。j/k 或 ↑/↓ 选择，Enter 展开或折叠目录，l/→ 展开或进入第一个子项，h/← 折叠或选中父目录。Tab 切换未暂存和已暂存。查找跳转会自动展开目标路径。
-鼠标左键单击文件进行预览，单击目录展开或折叠，单击查找结果直接跳转。滚轮在指针所在的目录树、预览或查找结果中滚动。
-Space 暂存或取消暂存，整个目录要按 y 确认。目录操作作用于该路径下所有变更。
-PgUp/PgDn 浏览预览，r 刷新，c 输入单行消息并按 Enter 提交全部暂存内容，Esc 取消输入，q 退出。
-预览限制 128 KiB，每行最多 600 个字符。暂不支持交互式签名、合并冲突编辑或嵌套仓库操作。
-暂存、取消暂存、丢弃和提交后两个区域都会更新。在其他程序中修改文件后按 r 刷新。
+## Review changes
 
-## 分支、历史与储藏
+The header shows the current branch. **Worktree** lists unstaged changes in the upper left. **Staged** lists changes ready to commit below it. The staged file count includes files inside collapsed folders.
 
-主界面顶部显示当前分支。按以下快捷键进入列表，用 ↑/↓、j/k、Shift+↑/↓ 或鼠标选择条目。Esc 取消输入或返回。
+Press `Tab` or click a tree to focus it. The ▶ marker identifies the active tree. Each tree remembers its cursor and expanded folders. A partially staged file appears in both trees. Select it in Worktree to see what remains unstaged or in Staged to see what the next commit will include.
 
-- `b` 本地分支。Enter 切换，`n` 新建并切换，`r` 重命名选中分支，`d` 后按 `y` 删除已合并到当前 HEAD 的非当前分支。按 `g` 可直接浏览所选分支的历史，无需切换。
-- `g` 当前提交历史。首次加载 100 条，按 `m` 再加载 100 条。右侧显示提交信息、文件统计与差异。
-- `s` 储藏列表。按 `n` 储藏所有已跟踪的变更（含暂存内容），按 `u` 额外包含未跟踪文件。可输入说明，按 Enter 保存。两者都作用于整个仓库，不受多选影响。
-- 选中储藏后，`a` 应用并保留，`p` 应用成功后移除，`d` 直接删除，均需按 `y` 确认。发生冲突时先检查工作区和储藏列表。
+| Key | Action |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Move down or up one row |
+| `Shift+↓` / `Shift+↑` | Move 10 rows, stopping at either end |
+| `Enter` | Expand or collapse a folder |
+| `l` / `→` | Expand a folder or move to its first child |
+| `h` / `←` | Collapse a folder or move to its parent |
+| `/` or `Ctrl+P` | Find a changed file in the active tree |
+| `Ctrl+O` | Return to the previous location after a search |
+| `PgUp` / `PgDn` | Scroll the preview |
+| `[` / `]` | Jump to the previous or next diff hunk |
+| `Space` | Stage or unstage the selection |
+| `d` | Review a discard request in Worktree |
+| `c` | Enter a one-line commit message |
+| `r` | Refresh both trees after external changes |
+| `?` / `q` | Show shortcuts or quit |
 
-历史和储藏列表中按 Enter 切换全宽预览。PgUp/PgDn 或滚轮上下滚动，←/→ 水平滚动，`[` 和 `]` 跳转差异块。大文件预览会截断。
+The finder matches filenames and path fragments using case-insensitive fuzzy search. Use the arrow keys or `Shift+↑` / `Shift+↓` to select a match. Press `Enter` or click a result to expand its path and preview the file. Press `Esc` to cancel.
 
-## 多选与批量操作
+Click a file to preview it or a folder to toggle it. The mouse wheel scrolls the tree, preview, or finder under the pointer.
 
-- `x` 或 Ctrl+单击切换单个条目。按 `v` 开始连续选择，用 ↑/↓ 或 j/k 调整范围，Shift+↑/↓ 一次移动 10 行。再次按 `v` 固定范围。Shift+单击也能选择一段。
-- Ctrl+A 选中当前视图的所有条目，包括折叠目录内的变更。Esc 清空选择，切换焦点到另一个目录树时也会清空。
-- ✓ 表示已选，◐ 表示目录内有单独选中的条目。折叠目录保留选择。选中整个目录时，子项不重复计数。
-- Space 批量暂存或取消暂存，包含整个目录时需按 `y` 确认。`d` 显示丢弃文件数量，按 `y` 确认。失败的条目保留选中状态，可修复后重试。`c` 始终提交全部暂存内容。
-- 部分终端会拦截带修饰键的鼠标点击，此时可用 `x` 和 `v`。
+**Committing always includes all staged changes**, regardless of which files you marked. Press `Enter` to submit the message or `Esc` to cancel. Both trees refresh after staging, unstaging, discarding, or committing.
 
-## 丢弃与恢复
+## Select multiple files
 
-在 WORKTREE 视图选中文件或目录，按 `d` 查看确认提示，按 `y` 执行，按 Esc 取消。
-目录操作包含该目录下所有未暂存变更，包括折叠的子目录。已跟踪文件从暂存区恢复，未跟踪文件移到备份目录。暂存区和被忽略的未跟踪文件保持不变。若要丢弃已暂存的修改，请先在 STAGED 视图取消暂存，再回到 WORKTREE 检查并丢弃。
+- Press `x` or Ctrl+click to toggle an individual item.
+- Press `v` to start a range. Move with the arrow keys or `j` / `k`, or hold Shift with the arrows to move 10 rows at a time. Press `v` again to keep the range. Shift+click also selects a range.
+- Press `Ctrl+A` to select everything in the active tree, including changes inside collapsed folders. Press `Esc` to clear marks. Switching trees also clears them.
+- A ✓ marks a selection. A ◐ marks a folder with selected descendants. Collapsing a folder preserves marks. Selecting a whole folder counts it once, including its descendants.
 
-执行后状态栏显示备份位置。可用以下命令查找备份，按原相对路径取回文件。
+Press `Space` to stage or unstage marked items. If the selection includes an entire folder, press `y` to confirm. Failed items stay marked for retry. If your terminal intercepts modified clicks, use `x` and `v` instead.
+
+## Discard and recover changes
+
+In Worktree, select files or folders and press `d`. Review the path or affected file count, then press `y` to confirm or `Esc` to cancel. **Discarding a folder affects all unstaged changes beneath it**, including collapsed subfolders.
+
+Swiftree backs up modified tracked files before restoring them from the index. It moves untracked files into the backup directory. Staged changes and ignored untracked files remain untouched. To discard staged edits, unstage them first and review them in Worktree.
+
+The status bar shows the backup location. From the repository root, list backups with the newest first.
 
 ```sh
 ls -dt "$(git rev-parse --git-dir)"/swiftree-discard-*
 ```
 
-备份保留修改前的工作区文件和移出的未跟踪文件，不会自动清理。原来已删除的文件没有内容可备份。目录操作分批执行，如遇错误，请检查工作区和备份目录。
+To recover a file, copy it from the backup directory to its original relative path. Backups remain until you remove them. Files already deleted from the working tree have no contents to back up. Folder operations run in batches, so check both the working tree and the backup directory if an error occurs.
 
-## 性能测试
+## Branches, history, and stashes
 
-bench.py 创建三个临时仓库，分别为 1000 × 100 个新增文件、单目录 100000 个文件、
-1000 个已有目录分别新增 100 个文件。内容为不同的单行 C 宏。
-无参数运行仅测 Git。读取命令运行五次，写入各一次。baseline.txt 是本机 Git 实测。
-传入可执行文件后还会在暂存前后逐层测量加载、首次绘制及 500 次 TestBackend 绘制 P95。
-模拟终端 120×40，不计真实终端 I/O。可单独在测试仓库运行 swiftree --bench。
-除查找文件时临时加载当前视图的变更路径外，只保留树中已展开的层级，纯未跟踪目录若 Git 返回 ./ 则在展开时枚举该目录内文件。
-所有写入在后台串行执行，预览延迟 75 ms，过期结果丢弃。
+Use `↑` / `↓`, `j` / `k`, `Shift+↑` / `Shift+↓`, or the mouse to select an entry. Press `Esc` to cancel input or go back.
 
-## 继续开发
+### Local branches (`b`)
 
-修改后请运行 cargo test，再用临时仓库验证 Tab、Space、目录确认、提交及滚动。
-核对 baseline.txt 最后一组是否完整。关注混合目录的扫描和首次 git add 的磁盘开销。
+Press `Enter` to switch branches, `n` to create and switch to a new branch, or `r` to rename the selected branch. Press `d` and confirm with `y` to delete a branch merged into the current HEAD. You cannot delete the current branch.
+
+Press `g` on a branch to browse its history without switching to it.
+
+### Commit history (`g`)
+
+From the main screen, press `g` to browse the latest 100 commits starting at HEAD. Press `m` to load another 100. The preview shows the commit message, file statistics, and patch.
+
+In history and stash views, press `Enter` to toggle the full-width preview. Scroll vertically with `PgUp` / `PgDn` or the mouse wheel, pan horizontally with `←` / `→`, and jump between hunks with `[` / `]`.
+
+### Stashes (`s`)
+
+Press `n` to stash tracked changes, including staged edits, or `u` to include untracked files too. Enter an optional message and press `Enter` to save. Both commands operate on the entire repository regardless of your selection.
+
+Select a stash and press `a` to apply and keep it, `p` to apply and remove it on success, or `d` to drop it without applying. Each action requires confirmation with `y`. If a conflict occurs, inspect the working tree and stash list before retrying.
+
+## Performance and limitations
+
+Swiftree keeps expanded tree levels in memory. When Git reports a fully untracked folder as `./`, Swiftree enumerates its files on expansion. The finder temporarily loads changed paths for the active tree. Git writes run one at a time in the background. Previews wait 75 ms after navigation and discard stale results.
+
+Previews are limited to 128 KiB per read and 600 characters per line. Swiftree does not currently support interactive signing, editing merge conflicts, or operating on nested repositories.
+
+## Benchmarks
+
+```sh
+python3 bench.py                                          # Measure Git alone
+python3 bench.py "$PWD/target/release/swiftree" | tee results.txt
+gtui --bench ../my-repo                                   # Measure an existing repository
+```
+
+`bench.py` creates three temporary repositories. Each contains 100,000 new files with distinct one-line C macros.
+
+| Layout | New files |
+| --- | --- |
+| Nested | 100 files in each of 1,000 new directories |
+| Flat | 100,000 files in one directory |
+| Mixed | 100 files in each of 1,000 existing directories |
+
+The script runs each timed Git read five times and each write once. [baseline.txt](baseline.txt) contains local Git timings.
+
+When given the release binary, the script also measures loading time, time to first draw, and the 95th percentile of 500 redraws at each sampled directory level before and after staging. Ratatui's `TestBackend` simulates a 120 × 40 terminal and excludes real terminal I/O.
+
+## Development
+
+Run `cargo fmt` and `cargo test` after making changes. In a temporary repository, check tree switching, staging and unstaging, folder confirmation, committing, and preview scrolling. When updating benchmarks, verify that the final mixed-layout results are complete. Pay particular attention to mixed-directory scans and disk activity during the first `git add`.
