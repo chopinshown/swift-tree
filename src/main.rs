@@ -1,3 +1,6 @@
+mod browser;
+use browser::{Action, Browser};
+use git::browse::{self, Source};
 mod finder;
 mod git;
 mod pane;
@@ -59,6 +62,8 @@ enum Confirmation {
 
 #[derive(Default)]
 struct View {
+    head: String,
+    browser: Option<Browser>,
     selection: Selection,
     finder: Option<Finder>,
     help: bool,
@@ -74,6 +79,27 @@ struct View {
     message: Option<String>,
 }
 impl View {
+    fn browse(&mut self, action: Action, tx: &mpsc::Sender<Reply>) {
+        let send = tx.clone();
+        match action {
+            Action::Close => self.browser = None,
+            Action::Load(source) => {
+                self.loading = true;
+                thread::spawn(move || {
+                    let result = browse::list(&source);
+                    let _ = send.send(Reply::Entries(source, result));
+                });
+            }
+            Action::Run(operation) => {
+                self.browser = None;
+                self.writing = true;
+                thread::spawn(move || {
+                    let _ = send.send(Reply::Operation(browse::execute(operation)));
+                });
+            }
+        }
+    }
+
     fn focus(&mut self, staged: bool) {
         if self.staged != staged {
             std::mem::swap(&mut self.active, &mut self.other);
@@ -170,6 +196,9 @@ impl View {
         {
             return;
         }
+        if let Some(browser) = &mut self.browser {
+            return browser.mouse(mouse, area);
+        }
         let [_, body, _] = pointer::sections(area);
         if let Some(finder) = &mut self.finder {
             return finder.mouse(mouse, body);
@@ -233,6 +262,7 @@ impl View {
     fn draw(&self, f: &mut Frame) {
         if self.help {
             let guide = [
+                " b · g · s     Local branches · Commit history · Stashes",
                 " / or Ctrl+P   Find changed files in this view",
                 " ↑/↓ · Enter   Select a match and jump",
                 " Ctrl+O        Return to the previous search location",
@@ -259,6 +289,9 @@ impl View {
             );
             return;
         }
+        if let Some(browser) = &self.browser {
+            return browser.draw(f, &self.head);
+        }
         if let Some(finder) = &self.finder {
             return finder.draw(f);
         }
@@ -273,7 +306,8 @@ impl View {
             ""
         };
         let title = format!(
-            " SWIFTREE  /  {mode}  /  {} visible  {} selected  {state}",
+            " SWIFTREE  /  {}  /  {mode}  /  {} visible  {} selected  {state}",
+            self.head,
             self.active.rows.len(),
             self.selection.len()
         );
@@ -358,7 +392,7 @@ impl View {
                 self.selection.len()
             )
         } else {
-            " / find · ? help · x mark · v range · d discard · Space stage/unstage · Tab switch · c commit · q quit".into()
+            " ? help · b branches · g log · s stash · / find · Space stage/unstage · c commit · q quit".into()
         };
         let bar = Paragraph::new(hint);
         let visual = self.selection.visual() && self.confirm.is_none() && self.message.is_none();
@@ -375,7 +409,9 @@ impl View {
 enum Reply {
     Children(Result<Vec<Item>>),
     Files(u64, Result<Finder>),
-    List(Result<Vec<Item>>, Result<Vec<Item>>),
+    List(Result<Vec<Item>>, Result<Vec<Item>>, String),
+    Entries(Source, Result<Vec<browse::Entry>>),
+    Operation(Result<String>),
     Preview(u64, Result<Vec<String>>),
     Write(Result<String>),
     Plan(Vec<Item>, Result<Vec<Item>>),
@@ -408,7 +444,7 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             thread::spawn(move || {
                 let current = tree::scan(&open, stage);
                 let opposite = tree::scan(&other, !stage);
-                let _ = send.send(Reply::List(current, opposite));
+                let _ = send.send(Reply::List(current, opposite, browse::head()));
             });
             dirty = true;
         }
@@ -443,7 +479,33 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                         Err(e) => v.status = e,
                     }
                 }
-                Reply::List(current, opposite) => {
+                Reply::Entries(source, result) => {
+                    v.loading = false;
+                    match result {
+                        Ok(rows) => {
+                            let pos = v.browser.as_ref().map_or(0, |b| b.load_position(&source));
+                            v.browser = Some(Browser::new(source, rows, pos));
+                        }
+                        Err(e) => {
+                            v.browser = None;
+                            v.status = e;
+                        }
+                    }
+                }
+                Reply::Operation(result) => {
+                    v.writing = false;
+                    v.status = result.unwrap_or_else(|e| {
+                        e.lines()
+                            .next()
+                            .unwrap_or("Git operation failed")
+                            .to_owned()
+                    });
+                    v.selection = Selection::default();
+                    history.clear();
+                    refresh = true;
+                }
+                Reply::List(current, opposite, head) => {
+                    v.head = head;
                     v.loading = false;
                     v.active.update(current, v.staged);
                     v.other.update(opposite, !v.staged);
@@ -514,6 +576,9 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         if refresh && !v.writing {
             continue;
         }
+        if let Some(browser) = &mut v.browser {
+            dirty |= browser.poll();
+        }
         if dirty {
             term.draw(|f| v.draw(f))?;
             dirty = false;
@@ -525,7 +590,8 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         }
         if !changed
             && event::poll(Duration::from_millis(
-                if v.finder.as_ref().is_some_and(|f| !f.ready)
+                if v.browser.as_ref().is_some_and(Browser::busy)
+                    || v.finder.as_ref().is_some_and(|f| !f.ready)
                     || reading
                     || pending.is_some()
                     || v.writing
@@ -570,6 +636,12 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                         continue;
                     }
                     v.status.clear();
+                    if let Some(browser) = &mut v.browser {
+                        if let Some(action) = browser.input(key) {
+                            v.browse(action, &tx);
+                        }
+                        continue;
+                    }
                     if let Some(finder) = &mut v.finder {
                         if key.code == K::Esc {
                             v.finder = None;
@@ -634,6 +706,20 @@ fn ui(term: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             v.selection.replace(&v.active.rows)
                         }
                         K::Char('?') => v.help = true,
+                        K::Char('b') if key.modifiers.is_empty() => {
+                            v.browse(Action::Load(Source::Branches), &tx)
+                        }
+                        K::Char('s') if key.modifiers.is_empty() => {
+                            v.browse(Action::Load(Source::Stashes), &tx)
+                        }
+                        K::Char('g') if key.modifiers.is_empty() => v.browse(
+                            Action::Load(Source::History {
+                                tip: "HEAD".into(),
+                                label: v.head.clone(),
+                                limit: 100,
+                            }),
+                            &tx,
+                        ),
                         K::Char('o') if key.modifiers.contains(Mod::CONTROL) => {
                             if let Some((base, staged, selected)) = history.pop() {
                                 v.focus(staged);

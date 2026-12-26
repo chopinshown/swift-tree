@@ -1,3 +1,4 @@
+pub mod browse;
 mod discard;
 pub use discard::{discard, discard_plan};
 use std::{
@@ -9,11 +10,16 @@ use std::{
     process::{Command, Stdio},
 };
 pub type Result<T> = std::result::Result<T, String>;
-fn command() -> Command {
+fn base_command() -> Command {
     let mut c = Command::new("git");
-    c.args(["--literal-pathspecs", "--no-pager"])
+    c.arg("--no-pager")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
+    c
+}
+fn command() -> Command {
+    let mut c = base_command();
+    c.arg("--literal-pathspecs");
     c
 }
 fn run(c: &mut Command) -> Result<Vec<u8>> {
@@ -206,7 +212,6 @@ pub fn commit(message: &str) -> Result<String> {
         .into())
 }
 pub fn preview(item: &Item, staged: bool) -> Result<Vec<String>> {
-    const LIMIT: u64 = 128 * 1024;
     let mut buf = Vec::new();
     if item.code == b'?' {
         let meta = std::fs::symlink_metadata(&item.path).map_err(|e| e.to_string())?;
@@ -228,30 +233,40 @@ pub fn preview(item: &Item, staged: bool) -> Result<Vec<String>> {
         if staged {
             c.arg("--cached");
         }
-        let mut child = c
-            .arg("--")
-            .arg(&item.path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let r = child
-            .stdout
-            .take()
-            .unwrap()
-            .take(LIMIT)
-            .read_to_end(&mut buf);
-        if buf.len() >= LIMIT as usize || r.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        r.map_err(|e| e.to_string())?;
-        if !status.success() && buf.len() < LIMIT as usize {
-            return Err("Diff failed".into());
-        }
+        return diff_output(c.arg("--").arg(&item.path));
     }
+    Ok(preview_lines(buf))
+}
+
+const LIMIT: u64 = 128 * 1024;
+
+fn diff_output(c: &mut Command) -> Result<Vec<String>> {
+    let mut buf = Vec::new();
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let r = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(LIMIT)
+        .read_to_end(&mut buf);
+    if buf.len() >= LIMIT as usize || r.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    r.map_err(|e| e.to_string())?;
+    if !status.success() && buf.len() < LIMIT as usize {
+        return Err("Diff failed".into());
+    }
+    Ok(preview_lines(buf))
+}
+
+fn preview_lines(buf: Vec<u8>) -> Vec<String> {
     if buf.contains(&0) {
-        return Ok(vec!["Binary file".into()]);
+        return vec!["Binary file".into()];
     }
     let mut lines: Vec<String> = String::from_utf8_lossy(&buf)
         .lines()
@@ -265,7 +280,7 @@ pub fn preview(item: &Item, staged: bool) -> Result<Vec<String>> {
     if buf.len() == LIMIT as usize {
         lines.push("[preview truncated]".into());
     }
-    Ok(lines)
+    lines
 }
 #[test]
 fn aggregate() {
@@ -310,6 +325,7 @@ fn workflow_in_temporary_repo() {
     assert!(path.exists());
     change(Path::new("SDK"), false).unwrap();
     commit("base").unwrap();
+    browse::check_workflow();
     std::fs::write(path, "int b;\n").unwrap();
     let item = scan(Path::new("SDK"), false).unwrap().remove(0);
     assert!(preview(&item, false)
@@ -322,6 +338,7 @@ fn workflow_in_temporary_repo() {
     // Use the same isolated worktree because the current directory is process-wide.
     discard::check_workflow(path);
     check_batch_workflow();
+    browse::check_conflicts();
     std::env::set_current_dir(old).unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
