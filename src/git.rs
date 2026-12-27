@@ -1,5 +1,6 @@
 pub mod browse;
 mod discard;
+pub mod history;
 pub use discard::{discard, discard_plan};
 use std::{
     collections::BTreeMap,

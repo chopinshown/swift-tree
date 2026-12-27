@@ -1,8 +1,8 @@
-# Swiftree 0.1 · Git TUI
+# Swiftree 0.1.1 · Git TUI
 
 Swiftree is a terminal interface for Git built with Rust and Ratatui. Browse changes in two directory trees, preview diffs, and stage files or entire folders. You can also manage local branches, review commit history, and work with stashes.
 
-Swiftree targets macOS and Linux. Version 0.1.0 passed release builds, unit tests, and interactive terminal tests on Apple Silicon Macs. Linux remains unverified.
+Swiftree targets macOS and Linux. Version 0.1.1 passed release builds, unit tests, and interactive terminal tests on Apple Silicon Macs. Linux remains unverified.
 
 ## Build and run
 
@@ -129,7 +129,11 @@ Press `g` on a branch to browse its history without switching to it.
 
 ### Commit history (`g`)
 
-From the main screen, press `g` to browse the latest 100 commits starting at HEAD. Press `m` to load another 100. The preview shows the commit message, file statistics, and patch.
+From the main screen, press `g` to browse the latest 100 commits starting at HEAD. Press `m` to load another 100. The upper-left pane lists commits. The lower-left **Changed files** pane shows paths, status, and added/deleted line counts for the selected commit. Renamed files show their previous path. Binary files show `bin` instead of line counts.
+
+- Select a commit to see its author, date, message, file statistics, and patch.
+- Press `Tab` or click a changed file to see its individual patch. Use `↑` / `↓` or `j` / `k` to browse files within that commit. Press `Tab` again to return to the commit overview.
+- Merge commits show changes relative to their first parent. The file list remains available even if the overview patch is truncated.
 
 In history and stash views, press `Enter` to toggle the full-width preview. Scroll vertically with `PgUp` / `PgDn` or the mouse wheel, pan horizontally with `←` / `→`, and jump between hunks with `[` / `]`.
 
