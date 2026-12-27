@@ -1,5 +1,7 @@
 mod browser;
+mod diff;
 use browser::{Action, Browser};
+use diff::Diff;
 use git::browse::{self, Source};
 mod finder;
 mod git;
@@ -76,7 +78,7 @@ struct View {
     active: Pane,
     other: Pane,
     staged: bool,
-    diff: Vec<String>,
+    diff: Diff,
     offset: usize,
     status: String,
     loading: bool,
@@ -219,7 +221,7 @@ impl View {
             if let Some(offset) = pointer::wheel(
                 mouse.kind,
                 self.offset,
-                self.diff.len().saturating_sub(height),
+                self.diff.lines.len().saturating_sub(height),
             ) {
                 self.offset = offset;
             }
@@ -326,25 +328,8 @@ impl View {
         );
         f.render_widget(Paragraph::new(title).black().on_cyan(), top);
         self.draw_trees(f, left);
-        let lines: Vec<Line> = self
-            .diff
-            .iter()
-            .skip(self.offset)
-            .take(right.height.saturating_sub(2) as usize)
-            .map(|s| {
-                let l = Line::from(s.as_str());
-                match s.as_bytes().first() {
-                    Some(b'+') => l.green(),
-                    Some(b'-') => l.red(),
-                    Some(b'@') => l.cyan(),
-                    _ => l,
-                }
-            })
-            .collect();
-        f.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title(" Preview · PgUp/PgDn ")),
-            right,
-        );
+        self.diff
+            .draw(f, right, " Preview · PgUp/PgDn ", self.offset, 0);
         let hint = if let Some(m) = &self.message {
             format!("Commit ALL staged | Enter submit · Esc cancel > {m}")
         } else if let Some(action) = &self.confirm {
@@ -458,7 +443,7 @@ fn ui(term: &mut ratatui::DefaultTerminal, mut roots: Vec<PathBuf>) -> io::Resul
             pane.rows = pane.rows.get(pane.pos).cloned().into_iter().collect();
             pane.pos = 0;
         }
-        view.diff = Vec::new();
+        view.diff = Diff::default();
         view.selection = Selection::default();
         view.status.clear();
         if !workspace.apply(action) {
@@ -492,7 +477,7 @@ fn session(
             v.selection.freeze();
             generation += 1;
             pending = None;
-            v.diff.clear();
+            v.diff = Diff::default();
             let (send, open, other, stage) = (
                 tx.clone(),
                 v.active.expanded.clone(),
@@ -580,7 +565,13 @@ fn session(
                 Reply::Preview(id, res) => {
                     reading = false;
                     if id == generation {
-                        v.diff = res.unwrap_or_else(|e| vec![e]);
+                        v.diff = match res {
+                            Ok(lines) if v.item().is_some_and(|item| item.code != b'?') => {
+                                Diff::new(lines)
+                            }
+                            Ok(lines) => Diff::plain(lines),
+                            Err(e) => Diff::plain(vec![e]),
+                        };
                     }
                 }
                 Reply::Plan(items, result) => {
@@ -774,7 +765,7 @@ fn session(
                     match key.code {
                         K::Char('q') if !v.writing => break,
                         K::PageDown => {
-                            v.offset = (v.offset + 12).min(v.diff.len().saturating_sub(1))
+                            v.offset = (v.offset + 12).min(v.diff.lines.len().saturating_sub(1))
                         }
                         K::PageUp => v.offset = v.offset.saturating_sub(12),
                         K::Up | K::Down => {
@@ -838,20 +829,7 @@ fn session(
                         }
                         K::Char('[' | ']') => {
                             let forward = key.code == K::Char(']');
-                            let mut hunks = v
-                                .diff
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, line)| line.starts_with("@@ "))
-                                .map(|(i, _)| i);
-                            let next = if forward {
-                                hunks.find(|&i| i > v.offset)
-                            } else {
-                                hunks.rev().find(|&i| i < v.offset)
-                            };
-                            if let Some(offset) =
-                                next.filter(|_| v.item().is_some_and(|i| i.code != b'?'))
-                            {
+                            if let Some(offset) = v.diff.hunk(v.offset, forward) {
                                 v.offset = offset;
                             } else {
                                 v.status = if forward {
@@ -938,7 +916,7 @@ fn session(
         if changed {
             generation += 1;
             v.offset = 0;
-            v.diff.clear();
+            v.diff = Diff::default();
             pending = v
                 .item()
                 .filter(|x| !x.dir)

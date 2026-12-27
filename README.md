@@ -88,6 +88,8 @@ Press `Tab` or click a tree to focus it. The ▶ marker identifies the active tr
 | `r` | Refresh both trees after external changes |
 | `?` / `q` | Show shortcuts or quit |
 
+Diff previews show **old** and **new** line numbers beside the patch. Context lines show both numbers. Deletions show only the old number, and additions show only the new number. The numbers stay in place when you pan horizontally in history or stash previews.
+
 The finder matches filenames and path fragments using case-insensitive fuzzy search. Use the arrow keys or `Shift+↑` / `Shift+↓` to select a match. Press `Enter` or click a result to expand its path and preview the file. Press `Esc` to cancel.
 
 Click a file to preview it or a folder to toggle it. The mouse wheel scrolls the tree, preview, or finder under the pointer.

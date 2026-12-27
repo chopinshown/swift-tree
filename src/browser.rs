@@ -4,7 +4,7 @@ use crate::{
         history::{self, Change},
         Result,
     },
-    move_selection, pointer,
+    move_selection, pointer, Diff,
 };
 use crossterm::event::{KeyCode as K, KeyEvent, MouseEvent};
 use ratatui::{
@@ -42,7 +42,7 @@ struct Files {
     focused: bool,
     viewport: pointer::Viewport,
     error: Option<String>,
-    overview: Vec<String>,
+    overview: Diff,
 }
 
 fn path_label(path: &std::path::Path) -> String {
@@ -124,7 +124,7 @@ pub struct Browser {
     full: bool,
     offset: usize,
     column: u16,
-    lines: Vec<String>,
+    diff: Diff,
     pending: Option<Instant>,
     files: Files,
     reading: Option<mpsc::Receiver<Preview>>,
@@ -146,7 +146,7 @@ impl Browser {
             full: false,
             offset: 0,
             column: 0,
-            lines: Vec::new(),
+            diff: Diff::default(),
             pending: None,
             files: Files::default(),
             reading: None,
@@ -162,7 +162,7 @@ impl Browser {
     fn select(&mut self, pos: usize) {
         self.pos = pos;
         self.files = Files::default();
-        self.lines.clear();
+        self.diff = Diff::default();
         self.offset = 0;
         self.column = 0;
         if !self.rows.is_empty() {
@@ -172,11 +172,11 @@ impl Browser {
 
     fn select_file(&mut self, pos: usize) {
         if !self.files.focused {
-            self.files.overview = std::mem::take(&mut self.lines);
+            self.files.overview = std::mem::take(&mut self.diff);
         }
         self.files.focused = true;
         self.files.pos = pos;
-        self.lines.clear();
+        self.diff = Diff::default();
         self.offset = 0;
         self.column = 0;
         self.pending = Some(Instant::now() + Duration::from_millis(75));
@@ -186,7 +186,7 @@ impl Browser {
         self.files.focused = false;
         if !self.files.rows.is_empty() {
             self.pending = None;
-            self.lines = std::mem::take(&mut self.files.overview);
+            self.diff = std::mem::take(&mut self.files.overview);
             self.offset = 0;
             self.column = 0;
         }
@@ -204,7 +204,7 @@ impl Browser {
             if self.pending.is_none() {
                 match result {
                     Ok(Preview::Overview(lines, files)) => {
-                        self.lines = lines;
+                        self.diff = Diff::new(lines);
                         match files {
                             Ok(rows) => self.files.rows = rows,
                             Err(e) => self.files.error = Some(e),
@@ -213,9 +213,9 @@ impl Browser {
                             self.select_file(0);
                         }
                     }
-                    Ok(Preview::Patch(lines)) if self.files.focused => self.lines = lines,
+                    Ok(Preview::Patch(lines)) if self.files.focused => self.diff = Diff::new(lines),
                     Ok(Preview::Patch(_)) => {}
-                    Err(_) => self.lines = vec!["Preview unavailable".into()],
+                    Err(_) => self.diff = Diff::plain(vec!["Preview unavailable".into()]),
                 }
                 dirty = true;
             }
@@ -335,7 +335,8 @@ impl Browser {
             K::Left => self.column = self.column.saturating_sub(8),
             K::Right => {
                 self.column = (self.column + 8).min(
-                    self.lines
+                    self.diff
+                        .lines
                         .iter()
                         .map(|s| Line::from(s.as_str()).width())
                         .max()
@@ -344,20 +345,11 @@ impl Browser {
                 )
             }
             K::PageUp => self.offset = self.offset.saturating_sub(12),
-            K::PageDown => self.offset = (self.offset + 12).min(self.lines.len().saturating_sub(1)),
+            K::PageDown => {
+                self.offset = (self.offset + 12).min(self.diff.lines.len().saturating_sub(1))
+            }
             K::Char(']' | '[') => {
-                let mut hunks = self
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, line)| line.starts_with("@@ "))
-                    .map(|(i, _)| i);
-                let next = if key.code == K::Char(']') {
-                    hunks.find(|&i| i > self.offset)
-                } else {
-                    hunks.rev().find(|&i| i < self.offset)
-                };
-                if let Some(offset) = next {
+                if let Some(offset) = self.diff.hunk(self.offset, key.code == K::Char(']')) {
                     self.offset = offset;
                 }
             }
@@ -454,6 +446,7 @@ impl Browser {
         let [left, files, right] = self.panes(body);
         if right.contains(Position::new(mouse.column, mouse.row)) {
             let max = self
+                .diff
                 .lines
                 .len()
                 .saturating_sub(right.height.saturating_sub(2) as usize);
@@ -550,30 +543,15 @@ impl Browser {
             (Some(e), _) => format!(" {} · {} ", e.name, e.summary),
             _ => " Preview ".into(),
         };
-        let mut lines: Vec<Line> = self
-            .lines
-            .iter()
-            .skip(self.offset)
-            .take(right.height.saturating_sub(2) as usize)
-            .map(|s| {
-                let line = Line::from(s.as_str());
-                match s.as_bytes().first() {
-                    Some(b'+') => line.green(),
-                    Some(b'-') => line.red(),
-                    Some(b'@') => line.cyan(),
-                    _ => line,
-                }
-            })
-            .collect();
-        if lines.is_empty() && self.busy() {
-            lines.push(" Loading preview…".dark_gray().into());
+        if self.diff.lines.is_empty() && self.busy() {
+            f.render_widget(
+                Paragraph::new(" Loading preview…".dark_gray())
+                    .block(Block::bordered().title(detail)),
+                right,
+            );
+        } else {
+            self.diff.draw(f, right, &detail, self.offset, self.column);
         }
-        f.render_widget(
-            Paragraph::new(lines)
-                .scroll((0, self.column))
-                .block(Block::bordered().title(detail)),
-            right,
-        );
         let text = match &self.prompt {
             Some(Prompt::Create) => format!(" Create and switch to branch > {}▏", self.input),
             Some(Prompt::Rename(e)) => format!(" Rename {} to > {}▏", e.name, self.input),
@@ -651,7 +629,7 @@ mod tests {
         };
         let mut history = Browser::new(source, vec![entry(), entry()], 0);
         history.pending = None;
-        history.lines = vec!["commit overview".into()];
+        history.diff = Diff::new(vec!["commit overview".into()]);
         history.files.rows = ["one", "two"]
             .into_iter()
             .map(|path| Change {
@@ -666,7 +644,7 @@ mod tests {
         assert_eq!(history.files.pos, 1);
         assert_eq!(history.pos, 0);
         history.input(K::Esc.into());
-        assert_eq!(history.lines, ["commit overview"]);
+        assert_eq!(history.diff.lines, ["commit overview"]);
         assert!(!history.files.focused);
         history.input(K::Down.into());
         assert_eq!(history.pos, 1);
