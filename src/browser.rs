@@ -1,12 +1,14 @@
+mod changes;
+use crate::file_style::{clipped, path_label};
 use crate::{
     git::{
         browse::{self, Entry, Operation, Source},
-        history::{self, Change},
-        Result,
+        history, Result,
     },
     move_selection, pointer, Diff,
 };
-use crossterm::event::{KeyCode as K, KeyEvent, MouseEvent};
+use changes::{Node, Tree};
+use crossterm::event::{KeyCode as K, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
     widgets::{Block, Cell, Paragraph, Row, Table},
@@ -31,13 +33,13 @@ enum Prompt {
 }
 
 enum Preview {
-    Overview(Vec<String>, Result<Vec<Change>>),
+    Overview(Vec<String>, Result<Tree>),
     Patch(Vec<String>),
 }
 
 #[derive(Default)]
 struct Files {
-    rows: Vec<Change>,
+    rows: Tree,
     pos: usize,
     focused: bool,
     viewport: pointer::Viewport,
@@ -45,66 +47,18 @@ struct Files {
     overview: Diff,
 }
 
-// Truncate on grapheme boundaries so wide names cannot displace the timestamp.
-fn clipped(value: &str, width: u16) -> String {
-    let span = Span::raw(value);
-    let mut text = String::new();
-    let mut used = 0;
-    for part in span.styled_graphemes(Style::default()) {
-        used += Span::raw(part.symbol).width();
-        if used > width as usize
-            || (used == width as usize && text.len() + part.symbol.len() < value.len())
-        {
-            text.push('…');
-            break;
-        }
-        text.push_str(part.symbol);
-    }
-    text
-}
-
-fn path_label(path: &std::path::Path) -> String {
-    path.to_string_lossy()
-        .chars()
-        .map(|c| if c.is_control() { '�' } else { c })
-        .collect()
-}
-
 impl Files {
     fn draw(&self, f: &mut Frame, area: Rect, busy: bool) {
         let height = area.height.saturating_sub(2) as usize;
         let start = self.viewport.start(self.pos, self.rows.len(), height);
-        let mut lines: Vec<Line> = self
-            .rows
-            .iter()
-            .enumerate()
-            .skip(start)
+        let mut lines: Vec<Line> = (start..self.rows.len())
             .take(height)
-            .map(|(i, file)| {
-                let color = match file.status {
-                    'A' => Color::Green,
-                    'D' => Color::Red,
-                    'R' => Color::Cyan,
-                    _ => Color::Yellow,
-                };
-                let name = path_label(&file.path);
-                let mut spans = vec![format!(" {} ", file.status).fg(color)];
-                if let Some((added, deleted)) = file.counts {
-                    spans.push(format!("+{added} ").green());
-                    spans.push(format!("-{deleted} ").red());
-                } else {
-                    spans.push("bin ".magenta());
-                }
-                spans.push(Span::raw(name));
-                if let Some(old) = &file.previous {
-                    spans.push(format!(" ← {}", path_label(old)).dim());
-                }
-                if self.focused && self.pos == i {
-                    for span in &mut spans {
-                        span.style = Style::new().black().on_cyan();
-                    }
-                }
-                Line::from(spans)
+            .map(|i| {
+                self.rows.line(
+                    i,
+                    area.width.saturating_sub(2),
+                    self.focused && self.pos == i,
+                )
             })
             .collect();
         if lines.is_empty() {
@@ -115,7 +69,7 @@ impl Files {
             });
         }
         let marker = if self.focused { "▶ " } else { "" };
-        let title = format!(" {marker}Changed files ({}) ", self.rows.len());
+        let title = format!(" {marker}Changed files ({}) ", self.rows.count);
         let border = if self.focused {
             Color::Cyan
         } else {
@@ -224,11 +178,14 @@ impl Browser {
                     Ok(Preview::Overview(lines, files)) => {
                         self.diff = Diff::new(lines);
                         match files {
-                            Ok(rows) => self.files.rows = rows,
+                            Ok(rows) => {
+                                self.files.pos = rows.first_file();
+                                self.files.rows = rows;
+                            }
                             Err(e) => self.files.error = Some(e),
                         }
                         if std::mem::take(&mut self.files.focused) && !self.files.rows.is_empty() {
-                            self.select_file(0);
+                            self.select_file(self.files.pos);
                         }
                     }
                     Ok(Preview::Patch(lines)) if self.files.focused => self.diff = Diff::new(lines),
@@ -253,14 +210,18 @@ impl Browser {
             let repo = repo.to_path_buf();
             thread::spawn(move || {
                 let preview = if let Some(file) = file {
-                    Preview::Patch(
-                        history::patch(&repo, &entry.oid, &file).unwrap_or_else(|e| vec![e]),
-                    )
+                    let patch = match file {
+                        Node::File(change) => history::patch(&repo, &entry.oid, &change),
+                        Node::Folder { path, .. } => {
+                            history::folder_patch(&repo, &entry.oid, &path)
+                        }
+                    };
+                    Preview::Patch(patch.unwrap_or_else(|e| vec![e]))
                 } else {
                     let files = if history {
-                        history::changes(&repo, &entry.oid)
+                        history::changes(&repo, &entry.oid).map(Tree::new)
                     } else {
-                        Ok(Vec::new())
+                        Ok(Tree::default())
                     };
                     let lines = browse::preview(&repo, &entry, stash).unwrap_or_else(|e| vec![e]);
                     Preview::Overview(lines, files)
@@ -315,6 +276,38 @@ impl Browser {
                 self.files.focused = true;
             }
             return None;
+        }
+        if self.files.focused && !self.full {
+            let pos = self.files.pos;
+            let node = self.files.rows.get(pos);
+            let folder = matches!(node, Some(Node::Folder { .. }));
+            let expanded = matches!(node, Some(Node::Folder { open: true, .. }));
+            match key.code {
+                K::Enter if folder => {
+                    self.files.rows.toggle(pos);
+                    return None;
+                }
+                K::Left if self.column > 0 => {}
+                K::Left | K::Char('h') | K::Backspace => {
+                    if expanded {
+                        self.files.rows.toggle(pos);
+                    } else if let Some(parent) = self.files.rows.parent(pos) {
+                        self.files.viewport.reset();
+                        self.select_file(parent);
+                    }
+                    return None;
+                }
+                K::Right | K::Char('l') if folder => {
+                    if expanded {
+                        self.files.viewport.reset();
+                        self.select_file(pos + 1);
+                    } else {
+                        self.files.rows.toggle(pos);
+                    }
+                    return None;
+                }
+                _ => {}
+            }
         }
         let entry = self.rows.get(self.pos);
         let (pos, len) = if self.files.focused {
@@ -572,6 +565,9 @@ impl Browser {
             if !self.files.focused || self.files.pos != pos {
                 self.select_file(pos);
             }
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.files.rows.toggle(pos);
+            }
         } else if let Some(pos) = self.viewport.select(mouse, left, self.pos, self.rows.len()) {
             if self.pos != pos {
                 self.select(pos);
@@ -591,7 +587,11 @@ impl Browser {
             ),
             Source::History { label, .. } => (
                 format!("History / {label}"),
-                "Tab commits/files · Enter zoom · PgUp/PgDn scroll · [ ] hunks · m more · Esc back",
+                if self.files.focused && !self.full {
+                    "Tab commits · h/l folders · Enter toggle/zoom · PgUp/PgDn scroll · Esc back"
+                } else {
+                    "Tab commits/files · Enter zoom · PgUp/PgDn scroll · [ ] hunks · m more · Esc back"
+                },
             ),
             Source::Stashes => (
                 "Stashes".to_owned(),
@@ -639,7 +639,7 @@ impl Browser {
         }
         let detail = match (self.rows.get(self.pos), self.files.rows.get(self.files.pos)) {
             (Some(e), Some(file)) if self.files.focused => {
-                format!(" {} · {} ", e.name, path_label(&file.path))
+                format!(" {} · {} ", e.name, path_label(file.path()))
             }
             (Some(e), _) if e.commit.is_some() => format!(" Commit details · {} ", e.name),
             (Some(e), _) => format!(" {} · {} ", e.name, e.summary),
@@ -733,15 +733,17 @@ mod tests {
         let mut history = Browser::new(source, vec![entry(), entry()], 0);
         history.pending = None;
         history.diff = Diff::new(vec!["commit overview".into()]);
-        history.files.rows = ["one", "two"]
-            .into_iter()
-            .map(|path| Change {
-                status: 'M',
-                path: path.into(),
-                previous: None,
-                counts: Some((1, 1)),
-            })
-            .collect();
+        history.files.rows = Tree::new(
+            ["one", "two"]
+                .into_iter()
+                .map(|path| history::Change {
+                    status: 'M',
+                    path: path.into(),
+                    previous: None,
+                    counts: Some((1, 1)),
+                })
+                .collect(),
+        );
         history.input(K::Tab.into());
         history.input(K::Down.into());
         assert_eq!(history.files.pos, 1);

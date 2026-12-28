@@ -71,32 +71,45 @@ pub fn label(p: &Path) -> String {
         .map(|c| if c.is_control() { '�' } else { c })
         .collect()
 }
+// Build each level from repo-relative Git records without spawning Git per folder.
 fn insert(map: &mut BTreeMap<PathBuf, Item>, base: &Path, raw: &[u8], code: u8) {
-    let end = raw.iter().position(|&c| c == b'/').unwrap_or(raw.len());
-    let path = base.join(OsStr::from_bytes(&raw[..end]));
-    let dir = end < raw.len();
-    let item = map.entry(path.clone()).or_insert(Item {
-        path,
-        dir,
-        code,
-        count: 0,
-    });
-    item.dir |= dir;
-    if item.code != code {
-        item.code = b'*';
-    }
-    if end + 1 != raw.len() {
-        item.count += 1;
+    let path = Path::new(OsStr::from_bytes(raw));
+    let nested = raw.ends_with(b"/");
+    for current in path
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && *p != base)
+    {
+        let dir = current != path || nested;
+        let item = map.entry(current.to_owned()).or_insert_with(|| Item {
+            path: current.to_owned(),
+            dir,
+            code,
+            count: 0,
+        });
+        item.dir |= dir;
+        // Unmerged paths can have both U and M records. Count the path only once.
+        if !item.dir && item.count > 0 {
+            if code == b'U' {
+                item.code = code;
+            }
+            return;
+        }
+        if item.code != code {
+            item.code = b'*';
+        }
+        if !nested || current != path {
+            item.count += 1;
+        }
     }
 }
-// Scope each listing to the current directory.
+
 pub fn scan(repo: &Path, base: &Path, staged: bool) -> Result<Vec<Item>> {
     let cwd = if base.as_os_str().is_empty() {
         Path::new(".")
     } else {
         base
     };
-    if repo.join(cwd).join(".git").exists() && cwd != Path::new(".") {
+    if cwd != Path::new(".") && repo.join(cwd).join(".git").exists() {
         return Err("Nested repository: open separately".into());
     }
     let mut map = BTreeMap::new();
@@ -119,32 +132,12 @@ pub fn scan(repo: &Path, base: &Path, staged: bool) -> Result<Vec<Item>> {
             break;
         }
         let raw = fields.next().ok_or("invalid diff record")?;
-        let local = Path::new(OsStr::from_bytes(raw))
-            .strip_prefix(base)
-            .map_err(|e| e.to_string())?;
-        insert(&mut map, base, local.as_os_str().as_bytes(), code[0]);
+        insert(&mut map, base, raw, code[0]);
     }
     if !staged && repo.join(cwd).is_dir() {
-        let data = run(command(repo).arg("-C").arg(cwd).args([
-            "ls-files",
-            "-zo",
-            "--exclude-standard",
-            "--directory",
-            "--no-empty-directory",
-            "--",
-            ".",
-        ]))?;
-        let data = if data == b"./\0" {
-            run(command(repo).arg("-C").arg(cwd).args([
-                "ls-files",
-                "-zo",
-                "--exclude-standard",
-                "--",
-                ".",
-            ]))?
-        } else {
-            data
-        };
+        let data = run(command(repo)
+            .args(["ls-files", "-zo", "--exclude-standard", "--"])
+            .arg(cwd))?;
         for raw in data.split(|&x| x == 0).filter(|r| !r.is_empty()) {
             insert(&mut map, base, raw, b'?');
         }
@@ -302,12 +295,26 @@ fn preview_lines(buf: Vec<u8>) -> Vec<String> {
     lines
 }
 #[test]
+fn conflict_takes_precedence_over_modification_for_files() {
+    let mut rows = BTreeMap::new();
+    for code in *b"UM" {
+        insert(&mut rows, Path::new(""), b"conflict.txt", code);
+        insert(&mut rows, Path::new(""), b"src/file", code);
+    }
+    assert_eq!(rows[Path::new("conflict.txt")].code, b'U');
+    assert_eq!(rows[Path::new("conflict.txt")].count, 1);
+    assert_eq!(rows[Path::new("src")].count, 1);
+    insert(&mut rows, Path::new(""), b"src/other", b'A');
+    assert_eq!(rows[Path::new("src")].code, b'*');
+}
+
+#[test]
 fn aggregate() {
     let mut m = BTreeMap::new();
     for n in 0..100000 {
         insert(&mut m, Path::new(""), format!("sdk/{n}").as_bytes(), b'A');
     }
-    assert_eq!(m.len(), 1);
+    assert_eq!(m.len(), 100001);
     assert_eq!(m.values().next().unwrap().count, 100000);
 }
 

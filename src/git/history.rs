@@ -37,6 +37,14 @@ pub fn changes(repo: &Path, oid: &str) -> Result<Vec<Change>> {
     parse(&output)
 }
 
+pub fn folder_patch(repo: &Path, oid: &str, folder: &Path) -> Result<Vec<String>> {
+    diff_output(
+        show(repo)
+            .args(["--stat", "--patch", oid, "--"])
+            .arg(folder),
+    )
+}
+
 pub fn patch(repo: &Path, oid: &str, change: &Change) -> Result<Vec<String>> {
     let mut cmd = show(repo);
     cmd.args(["--patch", oid, "--"]);

@@ -1,8 +1,8 @@
-# Swiftree 0.1.1 · Git TUI
+# Swiftree 0.1.2 · Git TUI
 
 Swiftree is a terminal interface for Git built with Rust and Ratatui. Browse changes in two directory trees, preview diffs, and stage files or entire folders. You can also manage local branches, review commit history, and work with stashes.
 
-Swiftree targets macOS and Linux. Version 0.1.1 passed release builds, unit tests, and interactive terminal tests on Apple Silicon Macs. Linux remains unverified.
+Swiftree targets macOS and Linux. Version 0.1.2 passed release builds, unit tests, and interactive terminal tests on Apple Silicon Macs. Linux remains unverified.
 
 ## Build and run
 
@@ -69,7 +69,9 @@ Swiftree saves up to 20 distinct worktree paths locally in `$XDG_STATE_HOME/swif
 
 The header shows the Swiftree version, repository number, name, and current branch. **Worktree** lists unstaged changes in the upper left. **Staged** lists changes ready to commit below it. The staged file count includes files inside collapsed folders.
 
-Press `Tab` or click a tree to focus it. The ▶ marker identifies the active tree. Each tree remembers its cursor and expanded folders. A partially staged file appears in both trees. Select it in Worktree to see what remains unstaged or in Staged to see what the next commit will include.
+The status letter and filename share a color, even on the highlighted row. Added files (`A`) are green, modified files (`M`) yellow, deleted files (`D`) red, untracked files (`?`) light blue, unmerged files (`U`) bright red, and type changes (`T`) magenta. A folder marked `*` contains mixed statuses. The preview title shows the selected file’s path.
+
+Press `Tab` or click a tree to focus it. The ▶ marker identifies the active tree. Both trees start fully expanded. Each remembers its cursor and the folders you collapse, even after refreshing or switching repositories. A partially staged file appears in both trees. Select it in Worktree to see what remains unstaged or in Staged to see what the next commit will include.
 
 | Key | Action |
 | --- | --- |
@@ -133,13 +135,14 @@ Press `g` on a branch to browse its history without switching to it.
 
 From the main screen, press `g` to browse the latest 100 commits starting at HEAD. Press `m` to load another 100. The full-width table shows the subject, author, and local commit time in separate columns. Narrow terminals hide the short commit ID first. **Committed (local)** uses the committer timestamp, which can differ from the author date after a rebase or cherry-pick.
 
-Below the table, **Changed files** shows paths, status, and added/deleted line counts for the selected commit. Renamed files show their previous path. Binary files show `bin` instead of line counts.
+Below the table, **Changed files** groups the selected commit’s files into an expanded directory tree. Folder counts include all changed files beneath them. File names and status letters share a color. Added files (`A`) are green, modified files (`M`) yellow, deleted files (`D`) red, renamed files (`R`) cyan, and type changes (`T`) magenta. Renames show the previous path. The right edge shows line counts or `bin` for binary files.
 
 - Select a commit to see the author’s name and email, commit time with seconds and UTC offset, full commit ID, message, change totals, and patch.
-- Press `Tab` or click a changed file to see its individual patch. Use `↑` / `↓` or `j` / `k` to browse files within that commit. Press `Tab` again to return to the commit overview.
+- Press `Tab` or click a changed file to see its individual patch. Use `↑` / `↓` or `j` / `k` to browse the tree. Press `Tab` again to return to the commit overview.
+- Select a folder to preview changes beneath it. Click the folder or press `Enter` to toggle it. Use `h` / `←` to collapse or move to the parent, and `l` / `→` to expand or move to the first child.
 - Merge commits show changes relative to their first parent. The file list remains available even if the overview patch is truncated.
 
-In history and stash views, press `Enter` to toggle the full-width preview. Scroll vertically with `PgUp` / `PgDn` or the mouse wheel, pan horizontally with `←` / `→`, and jump between hunks with `[` / `]`.
+On a commit, file, or stash, press `Enter` to toggle the full-width preview. Scroll vertically with `PgUp` / `PgDn` or the mouse wheel and jump between hunks with `[` / `]`. Use `←` / `→` to pan horizontally in full-width mode.
 
 ### Stashes (`s`)
 
@@ -149,7 +152,7 @@ Select a stash and press `a` to apply and keep it, `p` to apply and remove it on
 
 ## Performance and limitations
 
-Swiftree keeps expanded tree levels in memory. When Git reports a fully untracked folder as `./`, Swiftree enumerates its files on expansion. The finder temporarily loads changed paths for the active tree. Git writes run one at a time in the background. Previews wait 75 ms after navigation and discard stale results.
+Swiftree builds both trees from repository-wide Git listings. Opening a repository lists all changed paths, including untracked files, without starting a Git process for each folder. The finder temporarily loads changed paths for the active tree. Git writes run one at a time in the background. Previews wait 75 ms after navigation and discard stale results.
 
 Previews are limited to 128 KiB per read and 600 characters per line. Swiftree does not currently support interactive signing, editing merge conflicts, or operating on nested repositories.
 

@@ -3,6 +3,7 @@ mod diff;
 use browser::{Action, Browser};
 use diff::Diff;
 use git::browse::{self, Source};
+mod file_style;
 mod finder;
 mod git;
 mod pane;
@@ -69,7 +70,7 @@ enum Confirmation {
 struct View {
     repo: PathBuf,
     repo_label: String,
-    history: Vec<(tree::Expanded, bool, Option<PathBuf>)>,
+    history: Vec<(tree::Collapsed, bool, Option<PathBuf>)>,
     head: String,
     browser: Option<Browser>,
     selection: Selection,
@@ -150,12 +151,6 @@ impl View {
         self.active.rows.get(self.active.pos)
     }
     fn write(&mut self, action: Confirmation, tx: &mpsc::Sender<Reply>) {
-        if let Confirmation::Change(items) = &action {
-            // Reveal individually moved files without opening entire staged folders.
-            for item in items.iter().filter(|i| !i.dir) {
-                tree::reveal(&mut self.other.expanded, &item.path);
-            }
-        }
         let (send, staged) = (tx.clone(), self.staged);
         self.writing = true;
         let repo = self.repo.clone();
@@ -174,12 +169,12 @@ impl View {
         };
         let item = item.clone();
         self.selection.freeze();
-        if self.active.expanded.contains(&item.path) {
+        if self.active.is_open(self.active.pos) {
             if toggle {
                 tree::collapse(
                     &mut self.active.rows,
                     self.active.pos,
-                    &mut self.active.expanded,
+                    &mut self.active.collapsed,
                 );
             } else if self
                 .active
@@ -191,10 +186,11 @@ impl View {
             }
         } else {
             let (send, path, staged) = (tx.clone(), item.path.clone(), self.staged);
+            let folds = self.active.collapsed.clone();
             self.loading = true;
             let repo = self.repo.clone();
             thread::spawn(move || {
-                let _ = send.send(Reply::Children(git::scan(&repo, &path, staged)));
+                let _ = send.send(Reply::Children(tree::scan(&repo, &path, &folds, staged)));
             });
         }
     }
@@ -271,6 +267,87 @@ impl View {
         }
     }
 
+    fn header(&self, width: u16) -> String {
+        let mode = if self.staged { "STAGED" } else { "WORKTREE" };
+        let state = if self.writing {
+            "WRITING"
+        } else if self.loading {
+            "SCANNING"
+        } else {
+            ""
+        };
+        let suffix = if state.is_empty() {
+            format!(" / {mode}")
+        } else {
+            format!(" / {mode} · {state}")
+        };
+        let id = format!(" {APP_TITLE} / {} / {}", self.repo_label, self.head);
+        let mut title =
+            file_style::clipped(&id, width.saturating_sub(suffix.chars().count() as u16));
+        title.push_str(&suffix);
+        let counts = format!(
+            " / {} visible  {} selected",
+            self.active.rows.len(),
+            self.selection.len()
+        );
+        let available = (width as usize).saturating_sub(Span::raw(&title).width());
+        if counts.len() <= available {
+            title.push_str(&counts);
+        } else if self.selection.len() > 0 {
+            let selected = format!(" / {} selected", self.selection.len());
+            if selected.len() <= available {
+                title.push_str(&selected);
+            }
+        }
+        title
+    }
+
+    fn shortcuts(&self, width: u16) -> String {
+        let action = if self.staged {
+            "Space unstage"
+        } else {
+            "Space stage"
+        };
+        let marked = self.selection.len() > 0;
+        let mut hint = if marked {
+            let mode = if self.selection.visual() {
+                "VISUAL"
+            } else {
+                "MARKED"
+            };
+            format!(" {mode} · {} selected · Esc clear", self.selection.len())
+        } else {
+            " ? help · q quit".into()
+        };
+        let keys: &[&str] = if marked {
+            &[action, "d discard", "v range", "x toggle", "? help"]
+        } else {
+            &[
+                action,
+                "Tab switch",
+                "/ find",
+                "c commit",
+                "g log",
+                "o repos",
+                "x mark",
+                "v range",
+                "b branches",
+                "s stash",
+            ]
+        };
+        for &key in keys {
+            if self.staged && key == "d discard" {
+                continue;
+            }
+            if hint.chars().count() + 3 + key.len() > width as usize {
+                break;
+            }
+            hint.push_str(" · ");
+            hint.push_str(key);
+        }
+        hint
+    }
+
     fn draw(&self, f: &mut Frame) {
         if self.help {
             let guide = [
@@ -311,25 +388,15 @@ impl View {
         }
         let [top, body, bottom] = pointer::sections(f.area());
         let [left, right] = pointer::panes(body);
-        let mode = if self.staged { "STAGED" } else { "WORKTREE" };
-        let state = if self.writing {
-            "WRITING"
-        } else if self.loading {
-            "SCANNING"
-        } else {
-            ""
-        };
-        let title = format!(
-            " {APP_TITLE}  /  {}  /  {}  /  {mode}  /  {} visible  {} selected  {state}",
-            self.repo_label,
-            self.head,
-            self.active.rows.len(),
-            self.selection.len()
-        );
+        let title = self.header(top.width);
         f.render_widget(Paragraph::new(title).black().on_cyan(), top);
         self.draw_trees(f, left);
-        self.diff
-            .draw(f, right, " Preview · PgUp/PgDn ", self.offset, 0);
+        let preview = self
+            .item()
+            .filter(|item| !item.dir)
+            .map(|item| file_style::preview_title(&item.path, right.width))
+            .unwrap_or_else(|| " Preview · PgUp/PgDn ".into());
+        self.diff.draw(f, right, &preview, self.offset, 0);
         let hint = if let Some(m) = &self.message {
             format!("Commit ALL staged | Enter submit · Esc cancel > {m}")
         } else if let Some(action) = &self.confirm {
@@ -374,23 +441,8 @@ impl View {
             }
         } else if !self.status.is_empty() {
             self.status.clone()
-        } else if self.selection.len() > 0 {
-            let mode = if self.selection.visual() {
-                "VISUAL"
-            } else {
-                "MARKED"
-            };
-            let action = if self.staged {
-                "unstage"
-            } else {
-                "stage · d discard"
-            };
-            format!(
-                " {mode} · {} selected · Space {action} · v range · x toggle · Esc clear",
-                self.selection.len()
-            )
         } else {
-            " o repos · b branches · g log · s stash · / find · Space stage/unstage · c commit · ? help · q quit".into()
+            self.shortcuts(bottom.width)
         };
         let bar = Paragraph::new(hint);
         let visual = self.selection.visual() && self.confirm.is_none() && self.message.is_none();
@@ -438,7 +490,7 @@ fn ui(term: &mut ratatui::DefaultTerminal, mut roots: Vec<PathBuf>) -> io::Resul
             }
             _ => Ok(()),
         };
-        // Retain only the cursor path and expanded folders for inactive trees.
+        // Retain only the cursor path and manual folds for inactive trees.
         for pane in [&mut view.active, &mut view.other] {
             pane.rows = pane.rows.get(pane.pos).cloned().into_iter().collect();
             pane.pos = 0;
@@ -478,16 +530,16 @@ fn session(
             generation += 1;
             pending = None;
             v.diff = Diff::default();
-            let (send, open, other, stage) = (
+            let (send, folds, other, stage) = (
                 tx.clone(),
-                v.active.expanded.clone(),
-                v.other.expanded.clone(),
+                v.active.collapsed.clone(),
+                v.other.collapsed.clone(),
                 v.staged,
             );
             let repo = v.repo.clone();
             thread::spawn(move || {
-                let current = tree::scan(&repo, &open, stage);
-                let opposite = tree::scan(&repo, &other, !stage);
+                let current = tree::scan(&repo, std::path::Path::new(""), &folds, stage);
+                let opposite = tree::scan(&repo, std::path::Path::new(""), &other, !stage);
                 let _ = send.send(Reply::List(current, opposite, browse::head(&repo)));
             });
             dirty = true;
@@ -513,9 +565,7 @@ fn session(
                     v.loading = false;
                     match result {
                         Ok(children) if !children.is_empty() => {
-                            v.active
-                                .expanded
-                                .insert(v.active.rows[v.active.pos].path.clone());
+                            v.active.collapsed.remove(&v.active.rows[v.active.pos].path);
                             let at = v.active.pos + 1;
                             v.active.rows.splice(at..at, children);
                         }
@@ -612,11 +662,11 @@ fn session(
                 finder.submitted = false;
                 if let Some(path) = finder.selected() {
                     v.history.push((
-                        v.active.expanded.clone(),
+                        v.active.collapsed.clone(),
                         v.staged,
                         v.item().map(|i| i.path.clone()),
                     ));
-                    tree::reveal(&mut v.active.expanded, &path);
+                    tree::reveal(&mut v.active.collapsed, &path);
                     jump = Some(path);
                     v.finder = None;
                     refresh = true;
@@ -820,7 +870,7 @@ fn session(
                         K::Char('o') if key.modifiers.contains(Mod::CONTROL) => {
                             if let Some((base, staged, selected)) = v.history.pop() {
                                 v.focus(staged);
-                                v.active.expanded = base;
+                                v.active.collapsed = base;
                                 jump = selected;
                                 refresh = true;
                             } else {
@@ -858,14 +908,12 @@ fn session(
                             refresh = true;
                         }
                         K::Left | K::Backspace | K::Char('h') => {
-                            if v.item()
-                                .is_some_and(|i| v.active.expanded.contains(&i.path))
-                            {
+                            if v.active.is_open(v.active.pos) {
                                 v.selection.freeze();
                                 tree::collapse(
                                     &mut v.active.rows,
                                     v.active.pos,
-                                    &mut v.active.expanded,
+                                    &mut v.active.collapsed,
                                 );
                             } else if let Some(parent) = tree::parent(&v.active.rows, v.active.pos)
                             {
@@ -1065,7 +1113,7 @@ mod pane_tests {
         for expanded in [false, true] {
             if expanded {
                 view.focus(true);
-                view.active.expanded.insert("src".into());
+
                 view.active
                     .rows
                     .splice(1..1, [file("src/a.rs"), file("src/b.rs")]);
@@ -1115,5 +1163,40 @@ mod pane_tests {
         assert_eq!(view.selection.len(), 0);
         view.focus(false);
         assert_eq!(view.item().unwrap().path, PathBuf::from("two"));
+    }
+    #[test]
+    fn narrow_shortcuts_and_preview_follow_the_active_pane() {
+        let mut v = View::default();
+        v.active.update(
+            Ok(vec![file(
+                "project/非常长的文件夹名称/deeply/nested/src/main.rs",
+            )]),
+            false,
+        );
+        v.other.update(Ok(vec![file("lib.rs")]), true);
+        v.repo_label = "1/2 long-repository-name".to_owned();
+        v.head = "feature/very-long-branch-name".to_owned();
+        v.writing = true;
+        for width in [48, 60, 80, 120] {
+            let header = v.header(width);
+            assert!(header.contains("WORKTREE · WRITING"));
+            assert!(Span::raw(header).width() <= width as usize);
+        }
+        v.writing = false;
+        let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        for (action, filename) in [("Space stage", "src/main.rs"), ("Space unstage", "lib.rs")] {
+            let frame = term.draw(|f| v.draw(f)).unwrap();
+            let screen: String = frame
+                .buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(screen.contains(filename));
+            assert!(screen.contains("? help · q quit"));
+            assert!(screen.contains(action));
+            assert!(v.shortcuts(60).chars().count() <= 60);
+            v.focus(true);
+        }
     }
 }
