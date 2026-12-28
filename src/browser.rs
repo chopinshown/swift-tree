@@ -9,7 +9,7 @@ use crate::{
 use crossterm::event::{KeyCode as K, KeyEvent, MouseEvent};
 use ratatui::{
     prelude::*,
-    widgets::{Block, Paragraph},
+    widgets::{Block, Cell, Paragraph, Row, Table},
 };
 use std::{
     sync::mpsc,
@@ -43,6 +43,24 @@ struct Files {
     viewport: pointer::Viewport,
     error: Option<String>,
     overview: Diff,
+}
+
+// Truncate on grapheme boundaries so wide names cannot displace the timestamp.
+fn clipped(value: &str, width: u16) -> String {
+    let span = Span::raw(value);
+    let mut text = String::new();
+    let mut used = 0;
+    for part in span.styled_graphemes(Style::default()) {
+        used += Span::raw(part.symbol).width();
+        if used > width as usize
+            || (used == width as usize && text.len() + part.symbol.len() < value.len())
+        {
+            text.push('…');
+            break;
+        }
+        text.push_str(part.symbol);
+    }
+    text
 }
 
 fn path_label(path: &std::path::Path) -> String {
@@ -427,15 +445,107 @@ impl Browser {
         if self.full {
             return [Rect::default(), Rect::default(), body];
         }
-        let [left, right] = pointer::panes(body);
         if matches!(self.source, Source::History { .. }) {
-            let [commits, files] =
-                Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)])
-                    .areas(left);
-            [commits, files, right]
+            let height = (body.height.saturating_mul(2) / 5)
+                .max(4)
+                .min(self.rows.len().clamp(1, 20) as u16 + 3);
+            let [commits, details] =
+                Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(body);
+            let [files, preview] = pointer::panes(details);
+            [commits, files, preview]
         } else {
+            let [left, right] = pointer::panes(body);
             [left, Rect::default(), right]
         }
+    }
+
+    // The commit table has a fixed column header above the scrollable rows.
+    fn list_area(&self, area: Rect) -> Rect {
+        if matches!(self.source, Source::History { .. }) && area.height > 0 {
+            Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+        } else {
+            area
+        }
+    }
+
+    fn draw_commits(&self, f: &mut Frame, area: Rect) {
+        let height = self.list_area(area).height.saturating_sub(2) as usize;
+        let start = self.viewport.start(self.pos, self.rows.len(), height);
+        let focused = !self.files.focused;
+        let (marker, border) = if focused {
+            ("▶ ", Color::Cyan)
+        } else {
+            ("", Color::DarkGray)
+        };
+        let block = Block::bordered()
+            .title(format!(" {marker}Commits ({}) ", self.rows.len()).white())
+            .border_style(Style::new().fg(border));
+        if self.rows.is_empty() {
+            f.render_widget(Paragraph::new(" No commits yet").block(block), area);
+            return;
+        }
+        let width = block.inner(area).width;
+        let show_hash = width >= 62;
+        let gap = if show_hash { 2 } else { 1 };
+        let author_width = (width / 4).clamp(10, 32);
+        let time_width = 17;
+        let subject_width = width.saturating_sub(
+            author_width + time_width + if show_hash { 9 + 3 * gap } else { 2 * gap },
+        );
+        let mut headings = vec!["Subject", "Author", "Committed (local)"];
+        let mut widths = vec![
+            Constraint::Fill(1),
+            Constraint::Length(author_width),
+            Constraint::Length(time_width),
+        ];
+        if show_hash {
+            headings.insert(0, "Commit");
+            widths.insert(0, Constraint::Length(9));
+        }
+        let header = Row::new(headings).bold().cyan();
+        let rows = self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(i, entry)| {
+                let (author, time) = entry
+                    .commit
+                    .as_ref()
+                    .map(|info| (info.author.as_str(), info.committed.as_str()))
+                    .unwrap_or(("", ""));
+                let selected = i == self.pos;
+                let mut cells = Vec::with_capacity(4);
+                let accent = |value, color| {
+                    if selected {
+                        Cell::from(value)
+                    } else {
+                        Cell::from(value).fg(color)
+                    }
+                };
+                if show_hash {
+                    cells.push(accent(clipped(&entry.name, 9), Color::Yellow));
+                }
+                cells.push(Cell::from(clipped(&entry.summary, subject_width)));
+                cells.push(accent(clipped(author, author_width), Color::LightBlue));
+                cells.push(accent(time.to_owned(), Color::Green));
+                let row = Row::new(cells);
+                if selected && focused {
+                    row.black().on_cyan().bold()
+                } else if selected {
+                    row.bold().cyan().on_dark_gray()
+                } else {
+                    row
+                }
+            });
+        f.render_widget(
+            Table::new(rows, widths)
+                .column_spacing(gap)
+                .header(header)
+                .block(block),
+            area,
+        );
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, area: Rect) {
@@ -444,6 +554,7 @@ impl Browser {
         }
         let [_, body, _] = pointer::sections(area);
         let [left, files, right] = self.panes(body);
+        let left = self.list_area(left);
         if right.contains(Position::new(mouse.column, mouse.row)) {
             let max = self
                 .diff
@@ -496,7 +607,10 @@ impl Browser {
             .on_cyan(),
             top,
         );
-        if !self.full {
+        if !self.full && matches!(self.source, Source::History { .. }) {
+            self.draw_commits(f, left);
+            self.files.draw(f, files, self.busy());
+        } else if !self.full {
             let height = left.height.saturating_sub(2) as usize;
             let start = self.viewport.start(self.pos, self.rows.len(), height);
             let mut lines: Vec<Line> = self
@@ -508,9 +622,7 @@ impl Browser {
                 .map(|(i, entry)| {
                     let marker = if entry.current { "*" } else { " " };
                     let line = Line::from(format!("{marker} {}  {}", entry.name, entry.summary));
-                    if i == self.pos && self.files.focused {
-                        line.bold().cyan()
-                    } else if i == self.pos {
+                    if i == self.pos {
                         line.black().on_cyan()
                     } else if entry.current {
                         line.green()
@@ -522,24 +634,14 @@ impl Browser {
             if lines.is_empty() {
                 lines.push(" No entries".dark_gray().into());
             }
-            let mut block = Block::bordered().title(format!(" {} entries ", self.rows.len()));
-            if matches!(self.source, Source::History { .. }) {
-                self.files.draw(f, files, self.busy());
-                let (marker, border) = if self.files.focused {
-                    ("", Color::DarkGray)
-                } else {
-                    ("▶ ", Color::Cyan)
-                };
-                block = Block::bordered()
-                    .title(format!(" {marker}Commits ({}) ", self.rows.len()).white())
-                    .border_style(Style::new().fg(border));
-            }
+            let block = Block::bordered().title(format!(" {} entries ", self.rows.len()));
             f.render_widget(Paragraph::new(lines).block(block), left);
         }
         let detail = match (self.rows.get(self.pos), self.files.rows.get(self.files.pos)) {
             (Some(e), Some(file)) if self.files.focused => {
                 format!(" {} · {} ", e.name, path_label(&file.path))
             }
+            (Some(e), _) if e.commit.is_some() => format!(" Commit details · {} ", e.name),
             (Some(e), _) => format!(" {} · {} ", e.name, e.summary),
             _ => " Preview ".into(),
         };
@@ -581,6 +683,7 @@ mod tests {
             oid: "abc123".into(),
             current: false,
             summary: "First change".into(),
+            commit: None,
         }
     }
 
@@ -649,5 +752,52 @@ mod tests {
         history.input(K::Down.into());
         assert_eq!(history.pos, 1);
         assert!(history.files.rows.is_empty());
+    }
+    #[test]
+    fn author_and_commit_time_stay_visible_and_clicks_skip_the_header() {
+        let source = Source::History {
+            tip: "HEAD".into(),
+            label: "main".into(),
+            limit: 100,
+        };
+        let mut commit = entry();
+        commit.summary = "A very long subject ".repeat(10);
+        commit.commit = Some(browse::CommitInfo {
+            author: "Jamie Smith".into(),
+            committed: "2026-12-27 21:34".into(),
+        });
+        let mut history = Browser::new(source, vec![commit; 12], 0);
+        for width in [60, 80, 120] {
+            let mut term = Terminal::new(backend::TestBackend::new(width, 24)).unwrap();
+            let frame = term.draw(|f| history.draw(f, "repo", "main")).unwrap();
+            let lines: Vec<String> = frame
+                .buffer
+                .content
+                .chunks(width as usize)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            assert!(lines[2].contains("Committed (local)"), "{}", lines[2]);
+            assert!(lines[3].contains("Jamie Smith"), "{}", lines[3]);
+            assert!(lines[3].contains("2026-12-27 21:34"), "{}", lines[3]);
+            assert!(lines[3].contains('…'));
+        }
+        let mut mouse = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 74,
+            row: 4,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        history.mouse(mouse, area);
+        assert_eq!(history.pos, 1);
+        mouse.row = 2;
+        history.mouse(mouse, area);
+        assert_eq!(history.pos, 1);
+    }
+    #[test]
+    fn clipping_respects_display_width() {
+        assert_eq!(clipped("李海", 4), "李海");
+        assert_eq!(clipped("李海燕", 4), "李…");
+        assert_eq!(clipped("Cafe\u{301} Example", 5), "Cafe\u{301}…");
     }
 }

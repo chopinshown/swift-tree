@@ -3,10 +3,17 @@ use super::{base_command as command, diff_output, run, Result};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
+pub struct CommitInfo {
+    pub author: String,
+    pub committed: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub name: String,
     pub oid: String,
     pub summary: String,
+    pub commit: Option<CommitInfo>,
     pub current: bool,
 }
 
@@ -66,8 +73,8 @@ pub fn list(repo: &Path, source: &Source) -> Result<Vec<Entry>> {
                 "log",
                 "--no-show-signature",
                 "--no-notes",
-                "--format=%H%x00%h%x00 %x00%s  ·  %an  %ad",
-                "--date=short",
+                "--format=%H%x00%h%x00 %x00%s%x00%an%x00%cd",
+                "--date=format-local:%Y-%m-%d %H:%M",
                 "-n",
             ])
             .arg(limit.to_string())
@@ -87,14 +94,23 @@ pub fn list(repo: &Path, source: &Source) -> Result<Vec<Entry>> {
     data.split(|&b| b == b'\n')
         .filter(|r| !r.is_empty())
         .map(|row| {
-            let mut parts = row.splitn(4, |&b| b == 0);
+            let mut parts = row.splitn(6, |&b| b == 0);
             let oid = text(parts.next().unwrap());
             let name = std::str::from_utf8(parts.next().ok_or("Missing ref")?)
                 .map_err(|_| "Non-UTF-8 ref name")?
                 .to_owned();
             let current = parts.next() == Some(b"*");
             let summary = text(parts.next().ok_or("Missing summary")?);
+            let commit = if matches!(source, Source::History { .. }) {
+                Some(CommitInfo {
+                    author: text(parts.next().ok_or("Missing author")?),
+                    committed: text(parts.next().ok_or("Missing commit time")?),
+                })
+            } else {
+                None
+            };
             Ok(Entry {
+                commit,
                 name,
                 oid,
                 summary,
@@ -109,7 +125,11 @@ pub fn preview(repo: &Path, entry: &Entry, stash: bool) -> Result<Vec<String>> {
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
-        "--stat",
+        if entry.commit.is_some() {
+            "--shortstat"
+        } else {
+            "--stat"
+        },
         "--patch",
     ];
     if stash {
@@ -134,19 +154,17 @@ pub fn preview(repo: &Path, entry: &Entry, stash: bool) -> Result<Vec<String>> {
         }
         return Ok(lines);
     }
-    diff_output(
-        command(repo)
-            .args([
-                "show",
-                "--first-parent",
-                "-m",
-                "--no-show-signature",
-                "--format=medium",
-            ])
-            .args(flags)
-            .arg(&entry.oid)
-            .arg("--"),
-    )
+    let mut show = command(repo);
+    show.args(["show", "--first-parent", "-m", "--no-show-signature"]);
+    if entry.commit.is_some() {
+        show.args([
+            "--format=Author:    %an <%ae>%nCommitted: %cd%nCommit:    %H%n%w(0,4,4)%B",
+            "--date=format-local:%Y-%m-%d %H:%M:%S %z",
+        ]);
+    } else {
+        show.arg("--format=medium");
+    }
+    diff_output(show.args(flags).arg(&entry.oid).arg("--"))
 }
 
 fn check_name(repo: &Path, name: &str) -> Result<()> {
@@ -383,4 +401,43 @@ pub(super) fn check_conflicts(repo: &Path) {
         .unwrap_err()
         .contains("Stash kept"));
     assert_eq!(list(repo, &Source::Stashes).unwrap()[0].oid, stash.oid);
+}
+
+#[test]
+fn history_uses_the_author_name_and_the_committer_timestamp() {
+    let repo = std::env::temp_dir().join(format!("swiftree-dates-{}", std::process::id()));
+    std::fs::create_dir(&repo).unwrap();
+    super::init_test_repo(&repo);
+    run(command(&repo)
+        .env("GIT_AUTHOR_NAME", "Original Author")
+        .env("GIT_AUTHOR_EMAIL", "author@example.org")
+        .env("GIT_AUTHOR_DATE", "2020-06-01T12:00:00+00:00")
+        .env("GIT_COMMITTER_NAME", "Other Committer")
+        .env("GIT_COMMITTER_EMAIL", "other@example.org")
+        .env("GIT_COMMITTER_DATE", "2026-07-05T14:32:19+00:00")
+        .args([
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "A subject · with a separator",
+        ]))
+    .unwrap();
+    let rows = list(
+        &repo,
+        &Source::History {
+            tip: "HEAD".into(),
+            label: "test".into(),
+            limit: 1,
+        },
+    )
+    .unwrap();
+    let info = rows[0].commit.as_ref().unwrap();
+    assert_eq!(info.author, "Original Author");
+    assert_eq!(rows[0].summary, "A subject · with a separator");
+    assert!(info.committed.starts_with("2026-07-"));
+    assert_eq!(info.committed.len(), 16);
+    let details = preview(&repo, &rows[0], false).unwrap();
+    assert!(details[0].contains("Original Author <author@example.org>"));
+    assert!(details[1].contains(&format!("{}:19 ", info.committed)));
+    std::fs::remove_dir_all(repo).unwrap();
 }

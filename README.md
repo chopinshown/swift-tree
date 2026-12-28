@@ -131,9 +131,11 @@ Press `g` on a branch to browse its history without switching to it.
 
 ### Commit history (`g`)
 
-From the main screen, press `g` to browse the latest 100 commits starting at HEAD. Press `m` to load another 100. The upper-left pane lists commits. The lower-left **Changed files** pane shows paths, status, and added/deleted line counts for the selected commit. Renamed files show their previous path. Binary files show `bin` instead of line counts.
+From the main screen, press `g` to browse the latest 100 commits starting at HEAD. Press `m` to load another 100. The full-width table shows the subject, author, and local commit time in separate columns. Narrow terminals hide the short commit ID first. **Committed (local)** uses the committer timestamp, which can differ from the author date after a rebase or cherry-pick.
 
-- Select a commit to see its author, date, message, file statistics, and patch.
+Below the table, **Changed files** shows paths, status, and added/deleted line counts for the selected commit. Renamed files show their previous path. Binary files show `bin` instead of line counts.
+
+- Select a commit to see the author’s name and email, commit time with seconds and UTC offset, full commit ID, message, change totals, and patch.
 - Press `Tab` or click a changed file to see its individual patch. Use `↑` / `↓` or `j` / `k` to browse files within that commit. Press `Tab` again to return to the commit overview.
 - Merge commits show changes relative to their first parent. The file list remains available even if the overview patch is truncated.
 
