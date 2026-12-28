@@ -129,7 +129,11 @@ Use `↑` / `↓`, `j` / `k`, `Shift+↑` / `Shift+↓`, or the mouse to select 
 
 Press `Enter` to switch branches, `n` to create and switch to a new branch, or `r` to rename the selected branch. Press `d` and confirm with `y` to delete a branch merged into the current HEAD. You cannot delete the current branch.
 
-Press `g` on a branch to browse its history without switching to it.
+Highlight a branch to see its commits on the right. The checked-out branch is marked with `*` in the list. The commit table names the branch you are inspecting. Browsing leaves the worktree unchanged.
+
+- Press `Tab` or click a commit to focus history. Use `↑` / `↓` or `j` / `k` to update the changed-file tree and patch below it. Press `PgUp` to see the commit details above the patch.
+- Press `Tab` again to inspect individual files. Another `Tab` returns to the branch list. `Esc` moves back one level.
+- In the history pane, `Enter` zooms the preview. Only `Enter` in the branch list switches branches. Press `g` to open the full history view.
 
 ### Commit history (`g`)
 

@@ -35,6 +35,34 @@ use std::{
 
 const APP_TITLE: &str = concat!("SWIFTREE v", env!("CARGO_PKG_VERSION"));
 
+// Give the checked-out branch priority over the app and repository labels.
+fn title_bar(width: u16, head: &str, repo: &str, mode: &str) -> Line<'static> {
+    let branch = if head.is_empty() {
+        "HEAD …".to_owned()
+    } else if head.starts_with("detached ") {
+        head.to_owned()
+    } else {
+        format!("BRANCH {head}")
+    };
+    let mode = file_style::clipped(mode, (width / 2).min(width.saturating_sub(17)));
+    let available = (width as usize).saturating_sub(Span::raw(&mode).width() + 5);
+    let label = file_style::clipped(&branch, available as u16);
+    let mut line = Line::from(vec![
+        format!(" {label} ").black().on_green().bold(),
+        format!(" / {mode}").bold(),
+    ]);
+    let room = (width as usize).saturating_sub(line.width());
+    let name = format!(" / {repo}");
+    let version = format!(" / {APP_TITLE}");
+    if Span::raw(&name).width() + version.len() <= room {
+        line.push_span(name);
+        line.push_span(version);
+    } else if room > 6 {
+        line.push_span(file_style::clipped(&name, room as u16));
+    }
+    line
+}
+
 fn move_selection(pos: usize, len: usize, key: KeyEvent) -> usize {
     let step = if key.modifiers.contains(Mod::SHIFT) {
         10
@@ -267,7 +295,7 @@ impl View {
         }
     }
 
-    fn header(&self, width: u16) -> String {
+    fn header(&self, width: u16) -> Line<'static> {
         let mode = if self.staged { "STAGED" } else { "WORKTREE" };
         let state = if self.writing {
             "WRITING"
@@ -276,27 +304,24 @@ impl View {
         } else {
             ""
         };
-        let suffix = if state.is_empty() {
-            format!(" / {mode}")
+        let label = if state.is_empty() {
+            mode.to_owned()
         } else {
-            format!(" / {mode} · {state}")
+            format!("{mode} · {state}")
         };
-        let id = format!(" {APP_TITLE} / {} / {}", self.repo_label, self.head);
-        let mut title =
-            file_style::clipped(&id, width.saturating_sub(suffix.chars().count() as u16));
-        title.push_str(&suffix);
+        let mut title = title_bar(width, &self.head, &self.repo_label, &label);
         let counts = format!(
             " / {} visible  {} selected",
             self.active.rows.len(),
             self.selection.len()
         );
-        let available = (width as usize).saturating_sub(Span::raw(&title).width());
+        let available = (width as usize).saturating_sub(title.width());
         if counts.len() <= available {
-            title.push_str(&counts);
+            title.push_span(counts);
         } else if self.selection.len() > 0 {
             let selected = format!(" / {} selected", self.selection.len());
             if selected.len() <= available {
-                title.push_str(&selected);
+                title.push_span(selected);
             }
         }
         title
@@ -1179,8 +1204,9 @@ mod pane_tests {
         v.writing = true;
         for width in [48, 60, 80, 120] {
             let header = v.header(width);
-            assert!(header.contains("WORKTREE · WRITING"));
-            assert!(Span::raw(header).width() <= width as usize);
+            assert!(header.to_string().contains("WORKTREE · WRITING"));
+            assert!(header.to_string().contains("BRANCH feature"));
+            assert!(header.width() <= width as usize);
         }
         v.writing = false;
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();

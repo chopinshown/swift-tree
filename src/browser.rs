@@ -33,6 +33,7 @@ enum Prompt {
 }
 
 enum Preview {
+    History(Source, Result<Vec<Entry>>),
     Overview(Vec<String>, Result<Tree>),
     Patch(Vec<String>),
 }
@@ -45,6 +46,7 @@ struct Files {
     viewport: pointer::Viewport,
     error: Option<String>,
     overview: Diff,
+    overview_offset: usize,
 }
 
 impl Files {
@@ -87,6 +89,10 @@ impl Files {
 }
 
 pub struct Browser {
+    // Only a branch list owns a nested history browser. Its commit and file
+    // navigation are identical to the standalone history screen.
+    log: Option<Box<Browser>>,
+    log_focused: bool,
     source: Source,
     rows: Vec<Entry>,
     pos: usize,
@@ -109,6 +115,8 @@ impl Browser {
             .position(|e| e.current)
             .unwrap_or(old_pos.min(rows.len().saturating_sub(1)));
         let mut view = Self {
+            log: None,
+            log_focused: false,
             source,
             rows,
             pos,
@@ -128,10 +136,14 @@ impl Browser {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.reading.is_some()
+        self.pending.is_some()
+            || self.reading.is_some()
+            || self.log.as_ref().is_some_and(|log| log.busy())
     }
 
     fn select(&mut self, pos: usize) {
+        self.log = None;
+        self.log_focused = false;
         self.pos = pos;
         self.files = Files::default();
         self.diff = Diff::default();
@@ -144,6 +156,7 @@ impl Browser {
 
     fn select_file(&mut self, pos: usize) {
         if !self.files.focused {
+            self.files.overview_offset = self.offset;
             self.files.overview = std::mem::take(&mut self.diff);
         }
         self.files.focused = true;
@@ -159,13 +172,17 @@ impl Browser {
         if !self.files.rows.is_empty() {
             self.pending = None;
             self.diff = std::mem::take(&mut self.files.overview);
-            self.offset = 0;
+            self.offset = self.files.overview_offset;
             self.column = 0;
         }
     }
 
     // A pending request supersedes any preview still running.
     pub fn poll(&mut self, repo: &std::path::Path) -> bool {
+        self.poll_preview(repo, false)
+    }
+
+    fn poll_preview(&mut self, repo: &std::path::Path, embedded: bool) -> bool {
         let mut dirty = false;
         if let Some(rx) = &self.reading {
             let result = match rx.try_recv() {
@@ -175,7 +192,30 @@ impl Browser {
             self.reading = None;
             if self.pending.is_none() {
                 match result {
+                    Ok(Preview::History(source, result)) => match result {
+                        Ok(rows) => {
+                            let pos = self.log.as_ref().map_or(0, |log| log.pos);
+                            let mut log = Browser::new(source, rows, pos);
+                            if log.busy() {
+                                log.pending = Some(Instant::now());
+                            }
+                            self.log = Some(Box::new(log));
+                        }
+                        Err(error) => {
+                            self.log = None;
+                            self.log_focused = false;
+                            self.diff = Diff::plain(vec![error]);
+                        }
+                    },
                     Ok(Preview::Overview(lines, files)) => {
+                        // In the branch pane the commit table already shows the metadata.
+                        // Start at the patch while keeping the full overview above it.
+                        if embedded {
+                            self.offset = lines
+                                .iter()
+                                .position(|s| s.starts_with("diff --git "))
+                                .unwrap_or(0);
+                        }
                         self.diff = Diff::new(lines);
                         match files {
                             Ok(rows) => {
@@ -199,6 +239,8 @@ impl Browser {
             self.pending = None;
             let (tx, rx) = mpsc::channel();
             let entry = self.rows[self.pos].clone();
+            let branch = matches!(self.source, Source::Branches);
+            let limit = self.log.as_ref().map_or(100, |log| log.rows.len() + 100);
             let stash = matches!(self.source, Source::Stashes);
             let history = matches!(self.source, Source::History { .. });
             let file = self
@@ -209,7 +251,15 @@ impl Browser {
                 .cloned();
             let repo = repo.to_path_buf();
             thread::spawn(move || {
-                let preview = if let Some(file) = file {
+                let preview = if branch {
+                    let source = Source::History {
+                        tip: entry.oid,
+                        label: entry.name,
+                        limit,
+                    };
+                    let rows = browse::list(&repo, &source);
+                    Preview::History(source, rows)
+                } else if let Some(file) = file {
                     let patch = match file {
                         Node::File(change) => history::patch(&repo, &entry.oid, &change),
                         Node::Folder { path, .. } => {
@@ -229,6 +279,9 @@ impl Browser {
                 let _ = tx.send(preview);
             });
             self.reading = Some(rx);
+        }
+        if let Some(log) = &mut self.log {
+            dirty |= log.poll_preview(repo, true);
         }
         dirty
     }
@@ -265,6 +318,49 @@ impl Browser {
             }
             self.prompt = Some(prompt);
             return None;
+        }
+        if matches!(self.source, Source::Branches) && !self.rows.is_empty() {
+            if self.log_focused {
+                if let Some(log) = self.log.as_mut() {
+                    match key.code {
+                        K::Esc if !log.full && !log.files.focused => self.log_focused = false,
+                        K::Tab | K::BackTab
+                            if !log.full
+                                && (log.files.focused
+                                    || (log.files.rows.is_empty() && !log.busy())) =>
+                        {
+                            if log.files.focused {
+                                log.show_overview();
+                            }
+                            self.log_focused = false;
+                        }
+                        K::Char('q') if !log.full => return Some(Action::Close),
+                        K::Char('g') => return Some(Action::Load(log.source.clone())),
+                        _ => {
+                            if let Some(Action::Load(Source::History { .. })) = log.input(key) {
+                                self.pending = Some(Instant::now());
+                            }
+                        }
+                    }
+                } else if matches!(key.code, K::Esc | K::Tab | K::BackTab | K::Char('q')) {
+                    self.log_focused = false;
+                }
+                // A key pressed in history must never trigger a branch write.
+                return None;
+            }
+            if matches!(key.code, K::Tab | K::BackTab) {
+                self.log_focused = true;
+                return None;
+            }
+            if matches!(
+                key.code,
+                K::PageUp | K::PageDown | K::Left | K::Right | K::Char('[' | ']')
+            ) {
+                if let Some(log) = self.log.as_mut() {
+                    log.input(key);
+                }
+                return None;
+            }
         }
         if matches!(self.source, Source::History { .. }) && matches!(key.code, K::Tab | K::BackTab)
         {
@@ -424,6 +520,9 @@ impl Browser {
     }
 
     pub fn load_position(&self, source: &Source) -> usize {
+        if let Some(log) = &self.log {
+            return log.load_position(source);
+        }
         if matches!(
             (&self.source, source),
             (Source::History { .. }, Source::History { .. })
@@ -432,6 +531,14 @@ impl Browser {
         } else {
             0
         }
+    }
+
+    fn branch_panes(&self, body: Rect) -> [Rect; 2] {
+        if self.log.as_ref().is_some_and(|log| log.full) {
+            return [Rect::default(), body];
+        }
+        let width = (body.width / 4).clamp(17, 34).min(body.width / 2);
+        Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).areas(body)
     }
 
     fn panes(&self, body: Rect) -> [Rect; 3] {
@@ -461,17 +568,22 @@ impl Browser {
         }
     }
 
-    fn draw_commits(&self, f: &mut Frame, area: Rect) {
+    fn draw_commits(&self, f: &mut Frame, area: Rect, active: bool, branch: Option<&str>) {
         let height = self.list_area(area).height.saturating_sub(2) as usize;
         let start = self.viewport.start(self.pos, self.rows.len(), height);
-        let focused = !self.files.focused;
+        let focused = active && !self.files.focused;
         let (marker, border) = if focused {
             ("▶ ", Color::Cyan)
         } else {
             ("", Color::DarkGray)
         };
+        let title = if let Some(branch) = branch {
+            format!(" {marker}Commits · {branch} ")
+        } else {
+            format!(" {marker}Commits ({}) ", self.rows.len())
+        };
         let block = Block::bordered()
-            .title(format!(" {marker}Commits ({}) ", self.rows.len()).white())
+            .title(title.white())
             .border_style(Style::new().fg(border));
         if self.rows.is_empty() {
             f.render_widget(Paragraph::new(" No commits yet").block(block), area);
@@ -546,6 +658,32 @@ impl Browser {
             return;
         }
         let [_, body, _] = pointer::sections(area);
+        if matches!(self.source, Source::Branches) {
+            let [branches, details] = self.branch_panes(body);
+            if details.contains(Position::new(mouse.column, mouse.row)) {
+                if let Some(log) = &mut self.log {
+                    self.log_focused = true;
+                    log.mouse_body(mouse, details);
+                }
+            } else if let Some(pos) =
+                self.viewport
+                    .select(mouse, branches, self.pos, self.rows.len())
+            {
+                self.log_focused = false;
+                if pos != self.pos {
+                    self.select(pos);
+                } else if let Some(log) = &mut self.log {
+                    if log.files.focused {
+                        log.show_overview();
+                    }
+                }
+            }
+        } else {
+            self.mouse_body(mouse, body);
+        }
+    }
+
+    fn mouse_body(&mut self, mouse: MouseEvent, body: Rect) {
         let [left, files, right] = self.panes(body);
         let left = self.list_area(left);
         if right.contains(Position::new(mouse.column, mouse.row)) {
@@ -579,11 +717,18 @@ impl Browser {
 
     pub fn draw(&self, f: &mut Frame, repo_label: &str, head: &str) {
         let [top, body, bottom] = pointer::sections(f.area());
-        let [left, files, right] = self.panes(body);
         let (title, hint) = match &self.source {
             Source::Branches => (
                 "Local branches".to_owned(),
-                "Enter switch · g log · n create · r rename · d delete merged · Esc back",
+                if !self.log_focused {
+                    "Tab history · Enter switch · g full log · n create · r rename · d delete · Esc"
+                } else if self.log.as_ref().is_some_and(|log| log.full) {
+                    "Enter restore · PgUp/PgDn scroll · [ ] hunks · Esc back"
+                } else if self.log.as_ref().is_some_and(|log| log.files.focused) {
+                    "Tab branches · h/l folders · Enter toggle/zoom · Esc commits"
+                } else {
+                    "Tab files · ↑/↓ commits · Enter zoom · m more · g full log · Esc branches"
+                },
             ),
             Source::History { label, .. } => (
                 format!("History / {label}"),
@@ -598,17 +743,100 @@ impl Browser {
                 "n save · u include untracked · a apply · p pop · d drop · Enter zoom · Esc back",
             ),
         };
-        f.render_widget(
-            Paragraph::new(format!(
-                " {} / {repo_label} / {head} / {title}",
-                crate::APP_TITLE
-            ))
-            .black()
-            .on_cyan(),
-            top,
-        );
+        let header = crate::title_bar(top.width, head, repo_label, &title);
+        f.render_widget(Paragraph::new(header).black().on_cyan(), top);
+        if matches!(self.source, Source::Branches) {
+            self.draw_branches(f, body);
+        } else {
+            self.draw_body(f, body, true, None);
+        }
+        let text = match &self.prompt {
+            Some(Prompt::Create) => format!(" Create and switch to branch > {}▏", self.input),
+            Some(Prompt::Rename(e)) => format!(" Rename {} to > {}▏", e.name, self.input),
+            Some(Prompt::Save(untracked)) => format!(
+                " Stash {} · Enter saves · message > {}▏",
+                if *untracked {
+                    "tracked + untracked"
+                } else {
+                    "tracked"
+                },
+                self.input
+            ),
+            Some(Prompt::Confirm(question, _)) => format!(" y/N · {question}"),
+            None => format!(" {hint}"),
+        };
+        f.render_widget(Paragraph::new(text).yellow(), bottom);
+    }
+
+    fn draw_branches(&self, f: &mut Frame, body: Rect) {
+        let [left, right] = self.branch_panes(body);
+        if left.width > 0 {
+            let height = left.height.saturating_sub(2) as usize;
+            let start = self.viewport.start(self.pos, self.rows.len(), height);
+            let mut lines: Vec<Line> = self
+                .rows
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(height)
+                .map(|(i, e)| {
+                    let mark = if e.current { "*" } else { " " };
+                    let line = Line::from(format!(
+                        " {mark} {}",
+                        clipped(&e.name, left.width.saturating_sub(5))
+                    ));
+                    if i == self.pos && !self.log_focused {
+                        line.black().on_cyan().bold()
+                    } else if i == self.pos {
+                        line.cyan().bold().on_dark_gray()
+                    } else if e.current {
+                        line.green().bold()
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+            if lines.is_empty() {
+                lines.push(" No branches".dark_gray().into());
+            }
+            let (title, color) = if self.log_focused {
+                (" Branches ", Color::DarkGray)
+            } else {
+                (" ▶ Branches ", Color::Cyan)
+            };
+            f.render_widget(
+                Paragraph::new(lines).block(
+                    Block::bordered()
+                        .title(title.white())
+                        .border_style(Style::new().fg(color)),
+                ),
+                left,
+            );
+        }
+        if let Some(log) = &self.log {
+            let branch = self.rows.get(self.pos).map(|entry| entry.name.as_str());
+            log.draw_body(f, right, self.log_focused, branch);
+        } else {
+            let message = if self.busy() {
+                " Loading history…"
+            } else {
+                self.diff
+                    .lines
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or(" No commits yet")
+            };
+            f.render_widget(
+                Paragraph::new(message).block(Block::bordered().title(" Commits ")),
+                right,
+            );
+        }
+    }
+
+    fn draw_body(&self, f: &mut Frame, body: Rect, active: bool, branch: Option<&str>) {
+        let [left, files, right] = self.panes(body);
         if !self.full && matches!(self.source, Source::History { .. }) {
-            self.draw_commits(f, left);
+            self.draw_commits(f, left, active, branch);
             self.files.draw(f, files, self.busy());
         } else if !self.full {
             let height = left.height.saturating_sub(2) as usize;
@@ -641,6 +869,7 @@ impl Browser {
             (Some(e), Some(file)) if self.files.focused => {
                 format!(" {} · {} ", e.name, path_label(file.path()))
             }
+            (Some(e), _) if branch.is_some() => format!(" Changes · {} · PgUp/PgDn ", e.name),
             (Some(e), _) if e.commit.is_some() => format!(" Commit details · {} ", e.name),
             (Some(e), _) => format!(" {} · {} ", e.name, e.summary),
             _ => " Preview ".into(),
@@ -654,22 +883,6 @@ impl Browser {
         } else {
             self.diff.draw(f, right, &detail, self.offset, self.column);
         }
-        let text = match &self.prompt {
-            Some(Prompt::Create) => format!(" Create and switch to branch > {}▏", self.input),
-            Some(Prompt::Rename(e)) => format!(" Rename {} to > {}▏", e.name, self.input),
-            Some(Prompt::Save(untracked)) => format!(
-                " Stash {} · Enter saves · message > {}▏",
-                if *untracked {
-                    "tracked + untracked"
-                } else {
-                    "tracked"
-                },
-                self.input
-            ),
-            Some(Prompt::Confirm(question, _)) => format!(" y/N · {question}"),
-            None => format!(" {hint}"),
-        };
-        f.render_widget(Paragraph::new(text).yellow(), bottom);
     }
 }
 
@@ -801,5 +1014,91 @@ mod tests {
         assert_eq!(clipped("李海", 4), "李海");
         assert_eq!(clipped("李海燕", 4), "李…");
         assert_eq!(clipped("Cafe\u{301} Example", 5), "Cafe\u{301}…");
+    }
+    #[test]
+    fn branch_history_navigation_keeps_checkout_actions_in_branch_list() {
+        let mut main = entry();
+        main.name = "main".into();
+        main.current = true;
+        let mut branches = Browser::new(Source::Branches, vec![main, entry()], 0);
+        branches.input(K::Down.into());
+        branches.pending = None;
+        let source = Source::History {
+            tip: "abc123".into(),
+            label: "topic".into(),
+            limit: 100,
+        };
+        branches.input(K::Tab.into());
+        // Install a completed overview without touching any repository.
+        let mut log = Browser::new(source, vec![entry(), entry()], 0);
+        log.pending = None;
+        let (send, rx) = mpsc::channel();
+        log.reading = Some(rx);
+        let changed = history::Change {
+            status: 'M',
+            path: "src/lib.rs".into(),
+            previous: None,
+            counts: Some((1, 0)),
+        };
+        send.send(Preview::Overview(
+            vec![
+                "Author: A".into(),
+                "diff --git a/src/lib.rs b/src/lib.rs".into(),
+                "+new".into(),
+            ],
+            Ok(Tree::new(vec![changed])),
+        ))
+        .unwrap();
+        log.poll_preview(std::path::Path::new("."), true);
+        assert_eq!(log.offset, 1);
+        branches.log = Some(Box::new(log));
+        assert!(branches.input(K::Enter.into()).is_none());
+        assert!(branches.log.as_ref().unwrap().full);
+        branches.input(K::Esc.into());
+        branches.input(K::Tab.into());
+        assert!(branches.log.as_ref().unwrap().files.focused);
+        branches.input(K::Esc.into());
+        assert_eq!(branches.log.as_ref().unwrap().offset, 1);
+        branches.input(K::Down.into());
+        assert_eq!(branches.log.as_ref().unwrap().pos, 1);
+        assert!(branches.input(K::Char('d').into()).is_none());
+        assert!(branches.prompt.is_none());
+        branches.input(K::Esc.into());
+        assert!(
+            matches!(branches.input(K::Enter.into()),Some(Action::Run(Operation::Switch(e))) if e.name=="topic")
+        );
+    }
+
+    #[test]
+    fn branch_and_preview_labels_are_distinct() {
+        let mut branches = Browser::new(Source::Branches, vec![entry()], 0);
+        let source = Source::History {
+            tip: "abc123".into(),
+            label: "topic".into(),
+            limit: 100,
+        };
+        branches.log = Some(Box::new(Browser::new(source, vec![entry()], 0)));
+        for width in [80, 120] {
+            let mut term = Terminal::new(backend::TestBackend::new(width, 24)).unwrap();
+            let frame = term
+                .draw(|f| branches.draw(f, "1/1 repository", "main"))
+                .unwrap();
+            let screen: String = frame
+                .buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            for label in [
+                "BRANCH main",
+                "Commits · topic",
+                "First change",
+                "Changed files",
+                "Changes · topic",
+            ] {
+                assert!(screen.contains(label), "{label}");
+            }
+            assert_eq!(frame.buffer[(8, 0)].bg, Color::Green);
+        }
     }
 }
