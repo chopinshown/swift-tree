@@ -34,8 +34,8 @@ enum Prompt {
 
 enum Preview {
     History(Source, Result<Vec<Entry>>),
-    Overview(Vec<String>, Result<Tree>),
-    Patch(Vec<String>),
+    Overview(Diff, Result<Tree>),
+    Patch(Diff),
 }
 
 #[derive(Default)]
@@ -252,16 +252,17 @@ impl Browser {
                             self.diff = Diff::plain(vec![error]);
                         }
                     },
-                    Ok(Preview::Overview(lines, files)) => {
+                    Ok(Preview::Overview(diff, files)) => {
                         // In the branch pane the commit table already shows the metadata.
                         // Start at the patch while keeping the full overview above it.
                         if embedded {
-                            self.offset = lines
+                            self.offset = diff
+                                .lines
                                 .iter()
                                 .position(|s| s.starts_with("diff --git "))
                                 .unwrap_or(0);
                         }
-                        self.diff = Diff::new(lines);
+                        self.diff = diff;
                         match files {
                             Ok(rows) => {
                                 self.files.pos = rows.first_file();
@@ -273,7 +274,7 @@ impl Browser {
                             self.select_file(self.files.pos);
                         }
                     }
-                    Ok(Preview::Patch(lines)) if self.files.focused => self.diff = Diff::new(lines),
+                    Ok(Preview::Patch(diff)) if self.files.focused => self.diff = diff,
                     Ok(Preview::Patch(_)) => {}
                     Err(_) => self.diff = Diff::plain(vec!["Preview unavailable".into()]),
                 }
@@ -311,7 +312,7 @@ impl Browser {
                             history::folder_patch(&repo, &entry.oid, &path)
                         }
                     };
-                    Preview::Patch(patch.unwrap_or_else(|e| vec![e]))
+                    Preview::Patch(Diff::new(patch.unwrap_or_else(|e| vec![e])))
                 } else {
                     let files = if history {
                         history::changes(&repo, &entry.oid).map(Tree::new)
@@ -319,7 +320,7 @@ impl Browser {
                         Ok(Tree::default())
                     };
                     let lines = browse::preview(&repo, &entry, stash).unwrap_or_else(|e| vec![e]);
-                    Preview::Overview(lines, files)
+                    Preview::Overview(Diff::new(lines), files)
                 };
                 let _ = tx.send(preview);
             });
@@ -1086,11 +1087,11 @@ mod tests {
             counts: Some((1, 0)),
         };
         send.send(Preview::Overview(
-            vec![
+            Diff::new(vec![
                 "Author: A".into(),
                 "diff --git a/src/lib.rs b/src/lib.rs".into(),
                 "+new".into(),
-            ],
+            ]),
             Ok(Tree::new(vec![changed])),
         ))
         .unwrap();

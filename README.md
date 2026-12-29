@@ -6,7 +6,7 @@ Swiftree targets macOS and Linux. Version 0.1.2 passed release builds, unit test
 
 ## Build and run
 
-Use a recent stable Rust toolchain and Git 2.25 or later. The benchmark script also requires Python 3. The first build needs access to crates.io or a local dependency cache.
+Use a recent stable Rust toolchain, a C compiler for the bundled Oniguruma library, and Git 2.25 or later. The benchmark script also requires Python 3. The first build needs access to crates.io or a local dependency cache.
 
 From the repository root, run the tests and build the release binary.
 
@@ -98,6 +98,14 @@ The finder matches filenames and path fragments using case-insensitive fuzzy sea
 Click a file to preview it or a folder to toggle it. The mouse wheel scrolls the tree, preview, or finder under the pointer.
 
 **Committing always includes all staged changes**, regardless of which files you marked. Press `Enter` to submit the message or `Esc` to cancel. Both trees refresh after staging, unstaging, discarding, or committing.
+
+### Syntax highlighting
+
+Swiftree uses your terminal’s ANSI palette for code in Worktree, Staged, history, branch, and stash previews. Green `+` and red `-` markers and line numbers identify additions and deletions. Untracked source files also get highlighting.
+
+Swiftree detects each file independently by filename or extension. It can also recognize a script from its shebang when the first line is visible. Supported formats include C and C++, Rust, Python, Go, JavaScript, TypeScript, JSX, TSX, Java, C#, Kotlin, Swift, Ruby, PHP, shell scripts, HTML, CSS, SQL, JSON, YAML, TOML, Markdown, Dockerfiles, and Makefiles. Swiftree treats `.h` as C and `.ino` as C++.
+
+Unknown formats use the standard preview. Each diff hunk starts with fresh parser state, so comments or strings that begin outside the visible context may have incomplete highlighting. Highlighting works offline using syntect and two-face. Run `gtui --syntax-licenses` for bundled syntax and theme notices.
 
 ### Automatic refresh
 

@@ -12,6 +12,7 @@ mod refresh;
 mod repos;
 use pane::Pane;
 mod selection;
+mod syntax;
 mod tree;
 use crossterm::event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as Mod};
 use crossterm::{
@@ -489,7 +490,7 @@ enum Reply {
     List(Result<Vec<Item>>, Result<Vec<Item>>, String),
     Entries(Source, Result<Vec<browse::Entry>>),
     Operation(Result<String>),
-    Preview(u64, Result<Vec<String>>),
+    Preview(u64, Diff),
     Write(Result<String>),
     Plan(Vec<Item>, Result<Vec<Item>>),
     Batch(Result<git::Batch>),
@@ -674,16 +675,10 @@ fn session(
                     }
                     changed = true;
                 }
-                Reply::Preview(id, res) => {
+                Reply::Preview(id, diff) => {
                     reading = false;
                     if id == generation {
-                        v.diff = match res {
-                            Ok(lines) if v.item().is_some_and(|item| item.code != b'?') => {
-                                Diff::new(lines)
-                            }
-                            Ok(lines) => Diff::plain(lines),
-                            Err(e) => Diff::plain(vec![e]),
-                        };
+                        v.diff = diff;
                         v.offset = v.offset.min(v.diff.lines.len().saturating_sub(1));
                     }
                 }
@@ -1062,7 +1057,12 @@ fn session(
                 let (send, stage, id) = (tx.clone(), v.staged, generation);
                 let repo = v.repo.clone();
                 thread::spawn(move || {
-                    let _ = send.send(Reply::Preview(id, git::preview(&repo, &item, stage)));
+                    let diff = match git::preview(&repo, &item, stage) {
+                        Ok(lines) if item.code == b'?' => Diff::source(lines, &item.path),
+                        Ok(lines) => Diff::new(lines),
+                        Err(error) => Diff::plain(vec![error]),
+                    };
+                    let _ = send.send(Reply::Preview(id, diff));
                 });
             }
         }
@@ -1129,11 +1129,14 @@ fn main() -> Result<()> {
             options = false;
         } else if options && arg == "--bench" {
             benchmark = true;
+        } else if options && arg == "--syntax-licenses" {
+            print!("{}", two_face::acknowledgement::listing().to_md());
+            return Ok(());
         } else if options && (arg == "--version" || arg == "-V") {
             println!("Swiftree {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         } else if options && (arg == "--help" || arg == "-h") {
-            println!("{APP_TITLE}\n{USAGE}\n       gtui --version | -V\nOpen Git worktrees, defaulting to the current repository or the recent list.\nCtrl+O  recent repositories    n  open path    1-9  switch    Ctrl+W  close");
+            println!("{APP_TITLE}\n{USAGE}\n       gtui --version | -V | --syntax-licenses\nOpen Git worktrees, defaulting to the current repository or the recent list.\nCtrl+O  recent repositories    n  open path    1-9  switch    Ctrl+W  close");
             return Ok(());
         } else if options && arg.as_encoded_bytes().starts_with(b"-") {
             return Err(format!(

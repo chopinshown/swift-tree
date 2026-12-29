@@ -1,3 +1,4 @@
+use crate::syntax::{Patch, Source, Tokens};
 use ratatui::{
     prelude::*,
     widgets::{Block, Paragraph},
@@ -49,6 +50,7 @@ impl Hunk {
 pub struct Diff {
     pub lines: Vec<String>,
     rows: Vec<Row>,
+    tokens: Vec<Tokens>,
     digits: usize,
 }
 
@@ -60,28 +62,55 @@ impl Diff {
         }
     }
 
+    pub fn source(lines: Vec<String>, path: &std::path::Path) -> Self {
+        let mut source = Source::new(path);
+        let tokens = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| source.line(line, i == 0))
+            .collect();
+        Self {
+            lines,
+            tokens,
+            ..Self::default()
+        }
+    }
+
     // Index the original coordinates once so scrolling can start anywhere in a hunk.
     pub fn new(lines: Vec<String>) -> Self {
         let mut hunk = None;
+        let mut patch = Patch::default();
+        let mut tokens = Vec::with_capacity(lines.len());
         let mut max = 0;
         let mut rows = Vec::with_capacity(lines.len());
         for line in &lines {
-            if let Some(next) = Hunk::parse(line) {
+            let row = if let Some(next) = Hunk::parse(line) {
                 hunk = Some(next);
-                rows.push(Row::Header);
+                Row::Header
             } else if let Some(row) = hunk.as_mut().and_then(|h| h.row(line)) {
-                if let Row::Body(old, new) = row {
-                    max = max.max(old).max(new);
-                }
-                rows.push(row);
+                row
             } else {
                 hunk = None;
-                rows.push(Row::Metadata);
-            }
+                patch.metadata(line);
+                Row::Metadata
+            };
+            rows.push(row);
+            tokens.push(match row {
+                Row::Header => {
+                    patch.hunk();
+                    Tokens::default()
+                }
+                Row::Body(old, new) => {
+                    max = max.max(old).max(new);
+                    patch.line(line, old, new)
+                }
+                Row::Metadata => Tokens::default(),
+            });
         }
         Self {
             lines,
             rows,
+            tokens,
             digits: max.to_string().len().max(3),
         }
     }
@@ -123,17 +152,31 @@ impl Diff {
                     }
                     Row::Metadata => unreachable!(),
                 };
-                f.render_widget(Line::from(labels).dark_gray(), rect);
+                let gutter_color = match row {
+                    Row::Body(0, _) => Color::Green,
+                    Row::Body(_, 0) => Color::Red,
+                    _ => Color::DarkGray,
+                };
+                f.render_widget(Line::from(labels).fg(gutter_color), rect);
                 rect.x += gutter;
                 rect.width -= gutter;
             }
-            let content = Line::from(text.as_str());
-            let content = match text.as_bytes().first() {
-                Some(b'+') => content.green(),
-                Some(b'-') => content.red(),
-                Some(b'@') => content.cyan(),
-                _ => content,
-            };
+            let content = self
+                .tokens
+                .get(offset + y)
+                .and_then(|tokens| tokens.render(text, matches!(row, Row::Body(..))))
+                .unwrap_or_else(|| {
+                    let line = Line::from(text.as_str());
+                    if self.rows.is_empty() {
+                        return line;
+                    }
+                    match text.as_bytes().first() {
+                        Some(b'+') => line.green(),
+                        Some(b'-') => line.red(),
+                        Some(b'@') => line.cyan(),
+                        _ => line,
+                    }
+                });
             f.render_widget(Paragraph::new(content).scroll((0, column)), rect);
         }
     }
@@ -207,5 +250,39 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.contains("20001   322 │ econd"), "{screen}");
+    }
+    #[test]
+    fn syntax_and_git_markers_survive_mixed_file_scrolling() {
+        let patch = diff("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -2 +2 @@\n-fn old() {}\n+fn new() {}\ndiff --git a/my code.py b/my code.py\n--- /dev/null\n+++ b/my code.py\t\n@@ -0,0 +1 @@\n+def greeting():");
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let frame = term
+            .draw(|f| patch.draw(f, f.area(), "Preview", 4, 0))
+            .unwrap();
+        let cell = |x, y| &frame.buffer[(x, y)];
+        assert_eq!(cell(11, 1).fg, Color::Red);
+        assert_eq!(cell(11, 2).fg, Color::Green);
+        assert_eq!(cell(12, 2).symbol(), "f");
+        assert_ne!(cell(12, 2).fg, cell(15, 2).fg);
+        assert_eq!(cell(11, 7).fg, Color::Green);
+        assert_ne!(cell(12, 7).fg, cell(16, 7).fg);
+        let frame = term
+            .draw(|f| patch.draw(f, f.area(), "Preview", 10, 5))
+            .unwrap();
+        assert_eq!(frame.buffer[(11, 1)].symbol(), "g");
+        assert_eq!(frame.buffer[(7, 1)].symbol(), "1");
+    }
+
+    #[test]
+    fn untracked_source_is_not_treated_as_patch_metadata() {
+        let lines = vec![
+            "fn main() {".into(),
+            "    println!(\"你好\");".into(),
+            "}".into(),
+        ];
+        let source = Diff::source(lines, std::path::Path::new("demo.rs"));
+        assert!(source.rows.is_empty());
+        let line = source.tokens[1].render(&source.lines[1], false).unwrap();
+        assert_eq!(line.to_string(), source.lines[1]);
+        assert!(line.spans.len() > 1);
     }
 }
