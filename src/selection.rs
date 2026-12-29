@@ -67,6 +67,21 @@ impl Selection {
             self.marks.values().cloned().collect()
         }
     }
+    // Use the full list so marks under folded directories survive refreshes.
+    pub fn reconcile(&mut self, items: &[Item]) {
+        self.marks.retain(|path, item| {
+            let Ok(i) = items.binary_search_by(|other| other.path.cmp(path)) else {
+                return false;
+            };
+            if items[i].dir != item.dir {
+                return false;
+            }
+            item.code = items[i].code;
+            item.count = items[i].count;
+            true
+        });
+    }
+
     pub fn replace(&mut self, items: &[Item]) {
         *self = Self::default();
         for item in items {

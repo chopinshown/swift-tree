@@ -8,6 +8,7 @@ mod finder;
 mod git;
 mod pane;
 mod pointer;
+mod refresh;
 mod repos;
 use pane::Pane;
 mod selection;
@@ -381,7 +382,8 @@ impl View {
                 " b · g · s     Local branches · Commit history · Stashes",
                 " / or Ctrl+P   Find changed files in this view",
                 " ↑/↓ · Enter   Select a match and jump",
-                " Ctrl+O        Return to the previous search location",
+                " Ctrl+O        Recent repositories from any view",
+                " Ctrl+T        Return to the previous search location",
                 " j/k or ↓/↑    Move selection",
                 " Shift+↑/↓     Move 10 rows in the tree or finder",
                 " Enter toggles · →/l expand or child · ←/h collapse or parent",
@@ -395,8 +397,7 @@ impl View {
                 " Space         Stage / unstage (y confirms a folder)",
                 " d             Discard unstaged changes (y confirms, Esc cancels)",
                 " c             Commit all staged changes (Enter submits)",
-                " r             Refresh         q   Quit",
-                " Esc           Cancel input or close help",
+                " r             Refresh now (auto-refresh on)     q   Quit",
             ];
             f.render_widget(
                 Paragraph::new(guide.join("\n"))
@@ -482,6 +483,7 @@ impl View {
     }
 }
 enum Reply {
+    Auto(u64, Result<Box<refresh::Snapshot>>),
     Children(Result<Vec<Item>>),
     Files(u64, Result<Finder>),
     List(Result<Vec<Item>>, Result<Vec<Item>>, String),
@@ -520,6 +522,12 @@ fn ui(term: &mut ratatui::DefaultTerminal, mut roots: Vec<PathBuf>) -> io::Resul
             pane.rows = pane.rows.get(pane.pos).cloned().into_iter().collect();
             pane.pos = 0;
         }
+        // A new session has a different reply channel. Never resume a pending
+        // lookup or a destructive confirmation after switching repositories.
+        view.finder = None;
+        view.browser = None;
+        view.confirm = None;
+        view.help = false;
         view.diff = Diff::default();
         view.selection = Selection::default();
         view.status.clear();
@@ -545,6 +553,8 @@ fn session(
     let mut reading = false;
     let mut search_id = 0;
     let mut jump = None;
+    let mut watch = (!paths.is_empty()).then(|| refresh::Refresh::new(&v.repo));
+    let mut auto_busy = false;
 
     loop {
         if refresh && !v.loading && !v.writing {
@@ -569,10 +579,37 @@ fn session(
             });
             dirty = true;
         }
+        if let Some(watch) = watch.as_mut() {
+            if !auto_busy && v.can_refresh() && picker.is_none() && watch.due() {
+                auto_busy = true;
+                refresh::Snapshot::start(v, generation, tx.clone());
+            }
+        }
         let mut changed = false;
         while let Ok(msg) = rx.try_recv() {
             dirty = true;
             match msg {
+                Reply::Auto(id, result) => {
+                    auto_busy = false;
+                    if id != generation || !v.can_refresh() || refresh || picker.is_some() {
+                        if let Some(watch) = watch.as_mut() {
+                            watch.request();
+                        }
+                        continue;
+                    }
+                    match result {
+                        Ok(snapshot) => {
+                            if snapshot.apply(v) {
+                                changed = true;
+                            } else if v.item().is_some_and(|item| !item.dir) {
+                                // An edit can change the preview without changing the Git status.
+                                generation += 1;
+                                pending = Some(Instant::now());
+                            }
+                        }
+                        Err(error) => v.status = format!("Auto-refresh failed · {error}"),
+                    }
+                }
                 Reply::Files(id, result) => {
                     if id == search_id {
                         if let Some(finder) = &mut v.finder {
@@ -647,6 +684,7 @@ fn session(
                             Ok(lines) => Diff::plain(lines),
                             Err(e) => Diff::plain(vec![e]),
                         };
+                        v.offset = v.offset.min(v.diff.lines.len().saturating_sub(1));
                     }
                 }
                 Reply::Plan(items, result) => {
@@ -707,7 +745,16 @@ fn session(
         dirty |= picker.as_mut().is_some_and(repos::Picker::poll);
         if dirty {
             term.draw(|f| match &picker {
-                Some(menu) => menu.draw(f, paths, index),
+                Some(menu) => {
+                    menu.draw(f, paths, index);
+                    if v.writing {
+                        let [_, _, bottom] = pointer::sections(f.area());
+                        f.render_widget(
+                            Paragraph::new(" Waiting for Git before switching · Esc back").yellow(),
+                            bottom,
+                        );
+                    }
+                }
                 None => v.draw(f),
             })?;
             dirty = false;
@@ -722,6 +769,7 @@ fn session(
                 if picker.as_ref().is_some_and(repos::Picker::busy)
                     || v.browser.as_ref().is_some_and(Browser::busy)
                     || v.finder.as_ref().is_some_and(|f| !f.ready)
+                    || auto_busy
                     || reading
                     || pending.is_some()
                     || v.writing
@@ -747,6 +795,9 @@ fn session(
                     dirty = true;
                     let area = term.get_frame().area();
                     if let Some(menu) = &mut picker {
+                        if v.writing {
+                            continue;
+                        }
                         if let Some(action) = menu.mouse(mouse, area, paths.len()) {
                             return Ok(action);
                         }
@@ -776,14 +827,23 @@ fn session(
                             continue;
                         }
                     }
+                    // Handle this before any mode or text field can consume the key.
+                    if key.code == K::Char('o') && key.modifiers == Mod::CONTROL {
+                        picker
+                            .get_or_insert_with(|| repos::Picker::new(index, false, paths))
+                            .focus_recent(index, paths.len());
+                        continue;
+                    }
                     if let Some(menu) = &mut picker {
                         if menu.dismiss(key) {
                             if paths.is_empty() {
                                 return Ok(repos::Action::Quit);
                             }
                             picker = None;
-                        } else if let Some(action) = menu.input(key, paths.len()) {
-                            return Ok(action);
+                        } else if !v.writing {
+                            if let Some(action) = menu.input(key, paths.len()) {
+                                return Ok(action);
+                            }
                         }
                         continue;
                     }
@@ -892,7 +952,7 @@ fn session(
                             }),
                             &tx,
                         ),
-                        K::Char('o') if key.modifiers.contains(Mod::CONTROL) => {
+                        K::Char('t') if key.modifiers == Mod::CONTROL => {
                             if let Some((base, staged, selected)) = v.history.pop() {
                                 v.focus(staged);
                                 v.active.collapsed = base;
@@ -1073,7 +1133,7 @@ fn main() -> Result<()> {
             println!("Swiftree {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         } else if options && (arg == "--help" || arg == "-h") {
-            println!("{APP_TITLE}\n{USAGE}\n       gtui --version | -V\nOpen Git worktrees, defaulting to the current repository or the recent list.\no  open and recent    n  open path    1-9  switch    Ctrl+W  close");
+            println!("{APP_TITLE}\n{USAGE}\n       gtui --version | -V\nOpen Git worktrees, defaulting to the current repository or the recent list.\nCtrl+O  recent repositories    n  open path    1-9  switch    Ctrl+W  close");
             return Ok(());
         } else if options && arg.as_encoded_bytes().starts_with(b"-") {
             return Err(format!(

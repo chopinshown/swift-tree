@@ -12,7 +12,10 @@ pub fn reveal(collapsed: &mut Collapsed, target: &Path) {
 }
 
 pub fn scan(repo: &Path, base: &Path, collapsed: &Collapsed, staged: bool) -> Result<Vec<Item>> {
-    let mut rows = git::scan(repo, base, staged)?;
+    Ok(visible(git::scan(repo, base, staged)?, collapsed))
+}
+
+pub fn visible(mut rows: Vec<Item>, collapsed: &Collapsed) -> Vec<Item> {
     if !collapsed.is_empty() {
         // Path ordering places each directory immediately before all its descendants.
         let mut hidden: Option<PathBuf> = None;
@@ -27,7 +30,7 @@ pub fn scan(repo: &Path, base: &Path, collapsed: &Collapsed, staged: bool) -> Re
             true
         });
     }
-    Ok(rows)
+    rows
 }
 
 pub fn parent(rows: &[Item], pos: usize) -> Option<usize> {

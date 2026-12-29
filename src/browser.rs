@@ -135,6 +135,53 @@ impl Browser {
         view
     }
 
+    pub fn prompt_active(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    pub fn refresh(&mut self, source: &Source, rows: Vec<Entry>, head: &str) {
+        if source != &self.source || self.prompt_active() {
+            return;
+        }
+        if let Source::History { tip, label, .. } = &mut self.source {
+            if tip == "HEAD" {
+                head.clone_into(label);
+            }
+        }
+        if self.rows == rows {
+            return;
+        }
+        let old = self.rows.get(self.pos);
+        let next = old
+            .and_then(|item| {
+                rows.iter().position(|row| match source {
+                    Source::Branches => row.name == item.name,
+                    _ => row.oid == item.oid,
+                })
+            })
+            .unwrap_or_else(|| self.pos.min(rows.len().saturating_sub(1)));
+        let keep_preview = old.zip(rows.get(next)).is_some_and(|(a, b)| {
+            a.oid == b.oid && (!matches!(source, Source::Branches) || a.name == b.name)
+        });
+        self.rows = rows;
+        self.viewport.reset();
+        if keep_preview {
+            self.pos = next;
+        } else {
+            let log_focused = self.log_focused;
+            self.select(next);
+            self.log_focused = log_focused && !self.rows.is_empty();
+            if self.rows.is_empty() {
+                self.reading = None;
+                self.full = false;
+            }
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.pending.is_some()
             || self.reading.is_some()
@@ -149,9 +196,7 @@ impl Browser {
         self.diff = Diff::default();
         self.offset = 0;
         self.column = 0;
-        if !self.rows.is_empty() {
-            self.pending = Some(Instant::now() + Duration::from_millis(75));
-        }
+        self.pending = (!self.rows.is_empty()).then(|| Instant::now() + Duration::from_millis(75));
     }
 
     fn select_file(&mut self, pos: usize) {

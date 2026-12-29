@@ -56,6 +56,22 @@ pub fn root(repo: &Path) -> Result<PathBuf> {
         .canonicalize()
         .map_err(|e| e.to_string())
 }
+pub fn metadata_dirs(repo: &Path) -> Result<Vec<PathBuf>> {
+    let data = run(command(repo).args(["rev-parse", "--absolute-git-dir", "--git-common-dir"]))?;
+    let mut dirs: Vec<PathBuf> = data
+        .split(|&b| b == b'\n')
+        .filter(|p| !p.is_empty())
+        .map(|p| repo.join(OsStr::from_bytes(p)))
+        .collect();
+    if dirs.len() != 2 {
+        return Err("Invalid Git metadata paths".into());
+    }
+    if dirs[0].starts_with(&dirs[1]) {
+        dirs.remove(0);
+    }
+    Ok(dirs)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub path: PathBuf,

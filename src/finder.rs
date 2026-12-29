@@ -44,6 +44,18 @@ impl Finder {
         self.filter();
     }
 
+    pub fn refresh(&mut self, index: Self) {
+        let selected = self.selected();
+        self.populate(index);
+        if let Some(path) = selected {
+            self.pos = self
+                .matches
+                .iter()
+                .position(|&i| self.files[i].path == path)
+                .unwrap_or(0);
+        }
+    }
+
     fn filter(&mut self) {
         self.viewport.reset();
         self.pos = 0;

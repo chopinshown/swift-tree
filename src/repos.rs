@@ -97,6 +97,7 @@ pub struct Picker {
     status: String,
     pos: usize,
     input: Option<PathInput>,
+    paused_input: Option<PathInput>,
     viewport: pointer::Viewport,
 }
 
@@ -113,8 +114,21 @@ impl Picker {
             status,
             pos: current,
             input: open.then(PathInput::new),
+            paused_input: None,
             viewport: Default::default(),
         }
+    }
+
+    pub fn focus_recent(&mut self, current: usize, open: usize) {
+        if let Some(input) = self.input.take() {
+            self.paused_input = Some(input);
+        }
+        self.pos = if self.recent.is_empty() {
+            current
+        } else {
+            open
+        };
+        self.viewport.reset();
     }
 
     pub fn poll(&mut self) -> bool {
@@ -155,6 +169,7 @@ impl Picker {
             K::Up | K::Down => self.pos = move_selection(self.pos, count, key),
             K::Char('j') => self.pos = (self.pos + 1).min(count.saturating_sub(1)),
             K::Char('k') => self.pos = self.pos.saturating_sub(1),
+            K::Esc | K::Char('q') => self.input = self.paused_input.take(),
             K::Char('n') => self.input = Some(PathInput::new()),
             K::Enter => return self.activate(open),
             K::Char('w') if self.pos < open => return Some(Action::Close(self.pos)),
@@ -177,7 +192,9 @@ impl Picker {
     }
 
     pub fn dismiss(&self, key: KeyEvent) -> bool {
-        self.input.is_none() && matches!(key.code, K::Esc | K::Char('q'))
+        self.input.is_none()
+            && self.paused_input.is_none()
+            && matches!(key.code, K::Esc | K::Char('q'))
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, area: Rect, count: usize) -> Option<Action> {
@@ -258,6 +275,29 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_shortcut_focuses_first_recent_and_restores_path_input() {
+        let mut picker = Picker {
+            recent: vec!["one".into(), "two".into()],
+            status: String::new(),
+            pos: 1,
+            input: Some(PathInput::default()),
+            paused_input: None,
+            viewport: Default::default(),
+        };
+        picker.focus_recent(1, 3);
+        assert_eq!(picker.pos, 3);
+        assert!(picker.input.is_none());
+        assert!(!picker.dismiss(K::Esc.into()));
+        picker.input(K::Esc.into(), 3);
+        assert!(picker.input.is_some());
+        picker.input(K::Esc.into(), 3);
+        picker.recent.clear();
+        picker.focus_recent(1, 3);
+        assert_eq!(picker.pos, 1);
+        assert!(picker.dismiss(K::Esc.into()));
+    }
 
     #[test]
     fn switch_reopen_and_close_keep_the_right_worktree() {

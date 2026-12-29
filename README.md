@@ -43,6 +43,7 @@ gtui ~/Case/api ~/Case/client "../shared tools"
 
 | Key | Action |
 | --- | --- |
+| `Ctrl+O` | Open recent repositories from any view |
 | `o` or click the main header | List open and recent repositories with their full paths |
 | `n` | Open a local path from the main screen or repository list |
 | `1`–`9` | Switch directly to a numbered repository |
@@ -61,7 +62,7 @@ Opening a subdirectory of an open worktree focuses that entry. Linked worktrees 
 
 ### Recent repositories
 
-Press `o` to see recent worktrees below the open ones, most recently used first. Click an entry or press `Enter` to reopen it. Running `gtui` interactively outside a Git repository opens this picker directly. If a repository has moved, press `x` to forget the old path and `n` to open the new one.
+Press `Ctrl+O` from any view to open the picker with the most recent unopened worktree highlighted. Press `Esc` to return to the previous view or input. The picker lists open worktrees first, followed by recent ones in order of last use. Click an entry or press `Enter` to reopen it. Running `gtui` interactively outside a Git repository opens this picker directly. If a repository has moved, press `x` to forget the old path and `n` to open the new one.
 
 Swiftree saves up to 20 distinct worktree paths locally in `$XDG_STATE_HOME/swiftree/recent`, defaulting to `~/.local/state/swiftree/recent`. Only paths are saved. Closing a repository keeps it in the recent list.
 
@@ -81,13 +82,13 @@ Press `Tab` or click a tree to focus it. The ▶ marker identifies the active tr
 | `l` / `→` | Expand a folder or move to its first child |
 | `h` / `←` | Collapse a folder or move to its parent |
 | `/` or `Ctrl+P` | Find a changed file in the active tree |
-| `Ctrl+O` | Return to the previous location after a search |
+| `Ctrl+T` | Return to the previous location after a search |
 | `PgUp` / `PgDn` | Scroll the preview |
 | `[` / `]` | Jump to the previous or next diff hunk |
 | `Space` | Stage or unstage the selection |
 | `d` | Review a discard request in Worktree |
 | `c` | Enter a one-line commit message |
-| `r` | Refresh both trees after external changes |
+| `r` | Refresh both trees immediately |
 | `?` / `q` | Show shortcuts or quit |
 
 Diff previews show **old** and **new** line numbers beside the patch. Context lines show both numbers. Deletions show only the old number, and additions show only the new number. The numbers stay in place when you pan horizontally in history or stash previews.
@@ -97,6 +98,12 @@ The finder matches filenames and path fragments using case-insensitive fuzzy sea
 Click a file to preview it or a folder to toggle it. The mouse wheel scrolls the tree, preview, or finder under the pointer.
 
 **Committing always includes all staged changes**, regardless of which files you marked. Press `Enter` to submit the message or `Esc` to cancel. Both trees refresh after staging, unstaging, discarding, or committing.
+
+### Automatic refresh
+
+Swiftree watches the active worktree and Git metadata for changes from editors and other Git clients. It groups rapid edits into a single background refresh. The trees, current diff, branch label, finder, and open history, branch, or stash list update automatically. Inactive repositories refresh when you switch to them.
+
+A refresh preserves folded folders, the selected path, and marks on files that still have changes. Updates wait while you enter a message, confirm an action, select a range, or use the repository picker. Press `v` again to finish a range. Swiftree checks for missed events every 30 seconds and polls every two seconds if filesystem monitoring cannot start.
 
 ## Select multiple files
 

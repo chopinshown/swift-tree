@@ -53,6 +53,14 @@ impl Pane {
         parts.into_iter().rev().collect()
     }
 
+    pub fn refresh(&mut self, rows: Vec<Item>, staged: bool) -> bool {
+        if self.error.is_none() && self.rows == rows {
+            return false;
+        }
+        self.update(Ok(rows), staged);
+        true
+    }
+
     pub fn update(&mut self, result: git::Result<Vec<Item>>, staged: bool) {
         let rows = match result {
             Ok(rows) => rows,

@@ -2,13 +2,13 @@
 use super::{base_command as command, diff_output, run, Result};
 use std::path::Path;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitInfo {
     pub author: String,
     pub committed: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub oid: String,
@@ -17,7 +17,7 @@ pub struct Entry {
     pub current: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Branches,
     History {
