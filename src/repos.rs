@@ -92,12 +92,28 @@ impl Workspace {
     }
 }
 
+enum Input {
+    Open(PathInput),
+    Url(String),
+    Destination(String, PathInput),
+}
+
+impl Input {
+    fn path(&mut self) -> Option<&mut PathInput> {
+        match self {
+            Self::Open(path) | Self::Destination(_, path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
 pub struct Picker {
+    pub clone_request: Option<(String, PathBuf)>,
     recent: Vec<PathBuf>,
     status: String,
     pos: usize,
-    input: Option<PathInput>,
-    paused_input: Option<PathInput>,
+    input: Option<Input>,
+    paused_input: Option<Input>,
     viewport: pointer::Viewport,
 }
 
@@ -113,7 +129,8 @@ impl Picker {
             recent,
             status,
             pos: current,
-            input: open.then(PathInput::new),
+            input: open.then(|| Input::Open(PathInput::new())),
+            clone_request: None,
             paused_input: None,
             viewport: Default::default(),
         }
@@ -132,11 +149,18 @@ impl Picker {
     }
 
     pub fn poll(&mut self) -> bool {
-        self.input.as_mut().is_some_and(|input| input.poll(false))
+        self.input
+            .as_mut()
+            .and_then(Input::path)
+            .is_some_and(|input| input.poll(false))
     }
 
     pub fn busy(&self) -> bool {
-        self.input.as_ref().is_some_and(PathInput::busy)
+        matches!(&self.input, Some(Input::Open(path) | Input::Destination(_,path)) if path.busy())
+    }
+
+    pub fn clone_failed(&mut self, error: String) {
+        self.status = error;
     }
 
     fn activate(&mut self, open: usize) -> Option<Action> {
@@ -162,7 +186,36 @@ impl Picker {
                 self.input = None;
                 return None;
             }
-            return input.input(key);
+            match input {
+                Input::Open(path) => return path.input(key),
+                Input::Url(url) => match key.code {
+                    K::Enter => match git::remote::validate_url(url) {
+                        Ok(()) => {
+                            self.input =
+                                Some(Input::Destination(std::mem::take(url), PathInput::new()))
+                        }
+                        Err(e) => self.status = e,
+                    },
+                    K::Char(c) if !c.is_control() => url.push(c),
+                    K::Backspace => {
+                        url.pop();
+                    }
+                    _ => {}
+                },
+                Input::Destination(url, path) => {
+                    if key.code == K::Enter {
+                        if path.text().is_empty() {
+                            self.status = "Type a new destination directory".into();
+                        } else {
+                            self.clone_request =
+                                Some((url.clone(), expand_home(Path::new(path.text()))));
+                        }
+                    } else {
+                        path.input(key);
+                    }
+                }
+            }
+            return None;
         }
         self.viewport.reset();
         match key.code {
@@ -170,7 +223,8 @@ impl Picker {
             K::Char('j') => self.pos = (self.pos + 1).min(count.saturating_sub(1)),
             K::Char('k') => self.pos = self.pos.saturating_sub(1),
             K::Esc | K::Char('q') => self.input = self.paused_input.take(),
-            K::Char('n') => self.input = Some(PathInput::new()),
+            K::Char('n') => self.input = Some(Input::Open(PathInput::new())),
+            K::Char('c') => self.input = Some(Input::Url(String::new())),
             K::Enter => return self.activate(open),
             K::Char('w') if self.pos < open => return Some(Action::Close(self.pos)),
             K::Char('x') if self.pos >= open && self.pos < count => {
@@ -200,7 +254,9 @@ impl Picker {
     pub fn mouse(&mut self, mouse: MouseEvent, area: Rect, count: usize) -> Option<Action> {
         let [_, body, _] = pointer::sections(area);
         if let Some(input) = &mut self.input {
-            input.mouse(mouse, body);
+            if let Some(path) = input.path() {
+                path.mouse(mouse, body);
+            }
             return None;
         }
         self.status.clear();
@@ -216,7 +272,33 @@ impl Picker {
     pub fn draw(&self, f: &mut Frame, paths: &[PathBuf], active: usize) {
         let [top, body, bottom] = pointer::sections(f.area());
         if let Some(input) = &self.input {
-            return input.draw(f);
+            match input {
+                Input::Open(path) => path.draw(f, false),
+                Input::Destination(_, path) => path.draw(f, true),
+                Input::Url(url) => {
+                    let line = Line::from(format!(" Clone URL or local path > {url}▏"));
+                    let scroll = line.width().saturating_sub(top.width as usize) as u16;
+                    f.render_widget(
+                        Paragraph::new(line).scroll((0, scroll)).black().on_cyan(),
+                        top,
+                    );
+                    f.render_widget(
+                        Paragraph::new(
+                            " Use an SSH or HTTPS URL without credentials, or a local Git path.",
+                        ),
+                        body,
+                    );
+                    f.render_widget(
+                        Paragraph::new(" Enter choose destination · Esc cancel").yellow(),
+                        bottom,
+                    );
+                }
+            }
+            if !self.status.is_empty() {
+                f.render_widget(ratatui::widgets::Clear, bottom);
+                f.render_widget(Paragraph::new(self.status.as_str()).yellow(), bottom);
+            }
+            return;
         }
         let header = format!(
             " {} / Open repositories · {}    Recent · {}",
@@ -255,7 +337,7 @@ impl Picker {
             })
             .collect();
         if paths.is_empty() && self.recent.is_empty() {
-            lines.push(" No recent repositories. Press n to open a local path.".into());
+            lines.push(" No recent repositories. Press n to open a path or c to clone.".into());
         }
         f.render_widget(
             Paragraph::new(lines).block(Block::bordered().title(" Local worktrees ")),
@@ -264,9 +346,9 @@ impl Picker {
         let hint = if !self.status.is_empty() {
             &self.status
         } else if self.pos < paths.len() {
-            " ↑/↓ select · Enter switch · n open · w close · Esc back"
+            " ↑/↓ select · Enter switch · n open · c clone · w close · Esc back"
         } else {
-            " ↑/↓ select · Enter reopen · n open · x forget · Esc back"
+            " ↑/↓ select · Enter reopen · n open · c clone · x forget · Esc back"
         };
         f.render_widget(Paragraph::new(hint).yellow(), bottom);
     }
@@ -282,7 +364,8 @@ mod tests {
             recent: vec!["one".into(), "two".into()],
             status: String::new(),
             pos: 1,
-            input: Some(PathInput::default()),
+            input: Some(Input::Open(PathInput::default())),
+            clone_request: None,
             paused_input: None,
             viewport: Default::default(),
         };

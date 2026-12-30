@@ -3,7 +3,7 @@ use crate::file_style::{clipped, path_label};
 use crate::{
     git::{
         browse::{self, Entry, Operation, Source},
-        history, Result,
+        history, remote, Result,
     },
     move_selection, pointer, Diff,
 };
@@ -26,6 +26,10 @@ pub enum Action {
 }
 
 enum Prompt {
+    RemoteName,
+    RemoteUrl(String),
+    RemoteRename(std::sync::Arc<remote::Remote>),
+    Alert(String),
     Create,
     Rename(Entry),
     Save(bool),
@@ -93,6 +97,7 @@ pub struct Browser {
     // navigation are identical to the standalone history screen.
     log: Option<Box<Browser>>,
     log_focused: bool,
+    pub from_remotes: bool,
     source: Source,
     rows: Vec<Entry>,
     pos: usize,
@@ -117,6 +122,7 @@ impl Browser {
         let mut view = Self {
             log: None,
             log_focused: false,
+            from_remotes: false,
             source,
             rows,
             pos,
@@ -159,13 +165,14 @@ impl Browser {
         let next = old
             .and_then(|item| {
                 rows.iter().position(|row| match source {
-                    Source::Branches => row.name == item.name,
+                    Source::Branches | Source::Remotes => row.name == item.name,
                     _ => row.oid == item.oid,
                 })
             })
             .unwrap_or_else(|| self.pos.min(rows.len().saturating_sub(1)));
         let keep_preview = old.zip(rows.get(next)).is_some_and(|(a, b)| {
-            a.oid == b.oid && (!matches!(source, Source::Branches) || a.name == b.name)
+            a.oid == b.oid
+                && (!matches!(source, Source::Branches | Source::Remotes) || a.name == b.name)
         });
         self.rows = rows;
         self.viewport.reset();
@@ -174,7 +181,8 @@ impl Browser {
         } else {
             let log_focused = self.log_focused;
             self.select(next);
-            self.log_focused = log_focused && !self.rows.is_empty();
+            self.log_focused =
+                log_focused && self.rows.get(next).is_some_and(|e| !e.oid.is_empty());
             if self.rows.is_empty() {
                 self.reading = None;
                 self.full = false;
@@ -196,7 +204,14 @@ impl Browser {
         self.diff = Diff::default();
         self.offset = 0;
         self.column = 0;
-        self.pending = (!self.rows.is_empty()).then(|| Instant::now() + Duration::from_millis(75));
+        self.pending = self
+            .rows
+            .get(pos)
+            .filter(|entry| !entry.oid.is_empty())
+            .map(|_| Instant::now() + Duration::from_millis(75));
+        if self.pending.is_none() {
+            self.reading = None;
+        }
     }
 
     fn select_file(&mut self, pos: usize) {
@@ -285,7 +300,7 @@ impl Browser {
             self.pending = None;
             let (tx, rx) = mpsc::channel();
             let entry = self.rows[self.pos].clone();
-            let branch = matches!(self.source, Source::Branches);
+            let branch = matches!(self.source, Source::Branches | Source::Remotes);
             let limit = self.log.as_ref().map_or(100, |log| log.rows.len() + 100);
             let stash = matches!(self.source, Source::Stashes);
             let history = matches!(self.source, Source::History { .. });
@@ -332,9 +347,58 @@ impl Browser {
         dirty
     }
 
+    pub fn is_remote_view(&self) -> bool {
+        matches!(self.source, Source::Remotes) || self.from_remotes
+    }
+
+    fn remote_key(&mut self, key: K) {
+        use remote::{Operation as Op, Sync};
+        if key == K::Char('n') {
+            self.prompt = Some(Prompt::RemoteName);
+            return;
+        }
+        let Some(entry) = self.rows.get(self.pos) else {
+            return;
+        };
+        let Some(remote) = entry.remote.clone() else {
+            return;
+        };
+        self.prompt = Some(match key {
+            K::Char('r') if entry.oid.is_empty() => Prompt::RemoteRename(remote),
+            K::Char('d') if entry.oid.is_empty() => Prompt::Confirm(
+                format!("Remove {} and its tracking refs locally?", remote.name),
+                Operation::Remote(Op::Remove(remote)),
+            ),
+            K::Enter if !entry.oid.is_empty() => Prompt::Confirm(
+                format!(
+                    "Create and switch to a local branch tracking {}?",
+                    entry.name
+                ),
+                Operation::Remote(Op::Track(entry.clone())),
+            ),
+            K::Char(c @ ('f' | 'p' | 'P')) => {
+                let op = match c {
+                    'p' => Sync::Pull,
+                    'P' => Sync::Push,
+                    _ => Sync::Fetch,
+                };
+                match remote.confirm_sync(op, &entry.name) {
+                    Ok(question) => {
+                        Prompt::Confirm(question, Operation::Remote(Op::Sync(remote, op)))
+                    }
+                    Err(e) => Prompt::Alert(e),
+                }
+            }
+            _ => return,
+        });
+    }
+
     pub fn input(&mut self, key: KeyEvent) -> Option<Action> {
         use Operation::*;
         if let Some(prompt) = self.prompt.take() {
+            if matches!(prompt, Prompt::Alert(_)) {
+                return None;
+            }
             if let Prompt::Confirm(_, action) = prompt {
                 return (key.code == K::Char('y') && key.modifiers.is_empty())
                     .then_some(Action::Run(action));
@@ -347,6 +411,15 @@ impl Browser {
                 K::Enter => {
                     let text = std::mem::take(&mut self.input);
                     return Some(Action::Run(match prompt {
+                        Prompt::RemoteName => {
+                            self.prompt = Some(Prompt::RemoteUrl(text));
+                            return None;
+                        }
+                        Prompt::RemoteUrl(name) => Remote(remote::Operation::Add(name, text)),
+                        Prompt::RemoteRename(remote) => {
+                            Remote(remote::Operation::Rename(remote, text))
+                        }
+                        Prompt::Alert(_) => unreachable!(),
                         Prompt::Create => Create(text),
                         Prompt::Rename(e) => Rename(e, text),
                         Prompt::Save(untracked) => Save {
@@ -365,7 +438,9 @@ impl Browser {
             self.prompt = Some(prompt);
             return None;
         }
-        if matches!(self.source, Source::Branches) && !self.rows.is_empty() {
+        if matches!(self.source, Source::Branches | Source::Remotes)
+            && self.rows.get(self.pos).is_some_and(|e| !e.oid.is_empty())
+        {
             if self.log_focused {
                 if let Some(log) = self.log.as_mut() {
                     match key.code {
@@ -481,7 +556,11 @@ impl Browser {
             K::Esc if self.files.focused => self.show_overview(),
             K::Esc | K::Char('q') => {
                 if matches!(&self.source, Source::History { tip, .. } if tip != "HEAD") {
-                    return Some(Action::Load(Source::Branches));
+                    return Some(Action::Load(if self.from_remotes {
+                        Source::Remotes
+                    } else {
+                        Source::Branches
+                    }));
                 }
                 return Some(Action::Close);
             }
@@ -506,7 +585,10 @@ impl Browser {
                     self.offset = offset;
                 }
             }
-            K::Enter if !matches!(self.source, Source::Branches) && entry.is_some() => {
+            K::Enter
+                if !matches!(self.source, Source::Branches | Source::Remotes)
+                    && entry.is_some() =>
+            {
                 self.full = !self.full
             }
             _ => match (&self.source, key.code, entry) {
@@ -515,7 +597,9 @@ impl Browser {
                 (Source::Branches, K::Enter, Some(e)) => {
                     return Some(Action::Run(Switch(e.clone())))
                 }
-                (Source::Branches, K::Char('g'), Some(e)) => {
+                (Source::Branches | Source::Remotes, K::Char('g'), Some(e))
+                    if !e.oid.is_empty() =>
+                {
                     return Some(Action::Load(Source::History {
                         tip: e.oid.clone(),
                         label: e.name.clone(),
@@ -531,6 +615,7 @@ impl Browser {
                         Delete(e.clone()),
                     ))
                 }
+                (Source::Remotes, code, _) => self.remote_key(code),
                 (Source::History { limit, .. }, K::Char('m'), _) if self.rows.len() == *limit => {
                     let mut source = self.source.clone();
                     if let Source::History { limit, .. } = &mut source {
@@ -704,7 +789,7 @@ impl Browser {
             return;
         }
         let [_, body, _] = pointer::sections(area);
-        if matches!(self.source, Source::Branches) {
+        if matches!(self.source, Source::Branches | Source::Remotes) {
             let [branches, details] = self.branch_panes(body);
             if details.contains(Position::new(mouse.column, mouse.row)) {
                 if let Some(log) = &mut self.log {
@@ -764,8 +849,25 @@ impl Browser {
     pub fn draw(&self, f: &mut Frame, repo_label: &str, head: &str) {
         let [top, body, bottom] = pointer::sections(f.area());
         let (title, hint) = match &self.source {
-            Source::Branches => (
-                "Local branches".to_owned(),
+            Source::Remotes if !self.log_focused => (
+                self.rows
+                    .get(self.pos)
+                    .and_then(|e| e.remote.as_ref())
+                    .map(|r| format!("Remotes · {}", r.info()))
+                    .unwrap_or_else(|| "Remotes".to_owned()),
+                if self.rows.get(self.pos).is_some_and(|e| !e.oid.is_empty()) {
+                    "Tab history · Enter track · f fetch · p pull · P push · n add · Esc back"
+                } else {
+                    "n add · f fetch · p pull · P push · r rename · d remove · Esc back"
+                },
+            ),
+            Source::Branches | Source::Remotes => (
+                if matches!(self.source, Source::Remotes) {
+                    "Remotes"
+                } else {
+                    "Local branches"
+                }
+                .to_owned(),
                 if !self.log_focused {
                     "Tab history · Enter switch · g full log · n create · r rename · d delete · Esc"
                 } else if self.log.as_ref().is_some_and(|log| log.full) {
@@ -791,12 +893,18 @@ impl Browser {
         };
         let header = crate::title_bar(top.width, head, repo_label, &title);
         f.render_widget(Paragraph::new(header).black().on_cyan(), top);
-        if matches!(self.source, Source::Branches) {
+        if matches!(self.source, Source::Branches | Source::Remotes) {
             self.draw_branches(f, body);
         } else {
             self.draw_body(f, body, true, None);
         }
         let text = match &self.prompt {
+            Some(Prompt::RemoteName) => format!(" New remote name > {}▏", self.input),
+            Some(Prompt::RemoteUrl(name)) => {
+                format!(" URL for {name} (no credentials) > {}▏", self.input)
+            }
+            Some(Prompt::RemoteRename(r)) => format!(" Rename {} to > {}▏", r.name, self.input),
+            Some(Prompt::Alert(e)) => format!(" {e} · Esc back"),
             Some(Prompt::Create) => format!(" Create and switch to branch > {}▏", self.input),
             Some(Prompt::Rename(e)) => format!(" Rename {} to > {}▏", e.name, self.input),
             Some(Prompt::Save(untracked)) => format!(
@@ -827,10 +935,26 @@ impl Browser {
                 .take(height)
                 .map(|(i, e)| {
                     let mark = if e.current { "*" } else { " " };
-                    let line = Line::from(format!(
-                        " {mark} {}",
-                        clipped(&e.name, left.width.saturating_sub(5))
-                    ));
+                    let line = if let Some(remote) = &e.remote {
+                        if e.oid.is_empty() {
+                            Line::from(format!(
+                                " ▾ {}",
+                                clipped(&remote.name, left.width.saturating_sub(5))
+                            ))
+                            .bold()
+                        } else {
+                            let branch = &e.name[remote.name.len() + 1..];
+                            Line::from(format!(
+                                "  {mark} {}",
+                                clipped(branch, left.width.saturating_sub(6))
+                            ))
+                        }
+                    } else {
+                        Line::from(format!(
+                            " {mark} {}",
+                            clipped(&e.name, left.width.saturating_sub(5))
+                        ))
+                    };
                     if i == self.pos && !self.log_focused {
                         line.black().on_cyan().bold()
                     } else if i == self.pos {
@@ -843,12 +967,25 @@ impl Browser {
                 })
                 .collect();
             if lines.is_empty() {
-                lines.push(" No branches".dark_gray().into());
+                lines.push(
+                    if matches!(self.source, Source::Remotes) {
+                        " No remotes"
+                    } else {
+                        " No branches"
+                    }
+                    .dark_gray()
+                    .into(),
+                );
             }
-            let (title, color) = if self.log_focused {
-                (" Branches ", Color::DarkGray)
+            let name = if matches!(self.source, Source::Remotes) {
+                "Remotes"
             } else {
-                (" ▶ Branches ", Color::Cyan)
+                "Branches"
+            };
+            let (title, color) = if self.log_focused {
+                (format!(" {name} "), Color::DarkGray)
+            } else {
+                (format!(" ▶ {name} "), Color::Cyan)
             };
             f.render_widget(
                 Paragraph::new(lines).block(
@@ -859,7 +996,31 @@ impl Browser {
                 left,
             );
         }
-        if let Some(log) = &self.log {
+        if matches!(self.source, Source::Remotes)
+            && self.rows.get(self.pos).is_none_or(|e| e.oid.is_empty())
+        {
+            let mut info = vec![];
+            if let Some(remote) = self.rows.get(self.pos).and_then(|e| e.remote.as_ref()) {
+                info.extend([
+                    format!(" {}", remote.name).bold().cyan().into(),
+                    format!(" {}", remote.url()).into(),
+                    format!(" {}", remote.info()).into(),
+                    Line::raw(""),
+                    " f  Fetch remote branches".into(),
+                    " p  Fast-forward current branch".into(),
+                    " P  Push current branch".into(),
+                    " r  Rename remote".into(),
+                    " d  Remove local remote".into(),
+                ]);
+            } else {
+                info.push(" Press n to add a remote.".into());
+            }
+            info.push(" Ctrl+O then c to clone a repository.".into());
+            f.render_widget(
+                Paragraph::new(info).block(Block::bordered().title(" Remote details ")),
+                right,
+            );
+        } else if let Some(log) = &self.log {
             let branch = self.rows.get(self.pos).map(|entry| entry.name.as_str());
             log.draw_body(f, right, self.log_focused, branch);
         } else {
@@ -943,6 +1104,7 @@ mod tests {
             current: false,
             summary: "First change".into(),
             commit: None,
+            remote: None,
         }
     }
 

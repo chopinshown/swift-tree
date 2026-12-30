@@ -15,11 +15,13 @@ pub struct Entry {
     pub summary: String,
     pub commit: Option<CommitInfo>,
     pub current: bool,
+    pub remote: Option<std::sync::Arc<super::remote::Remote>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Branches,
+    Remotes,
     History {
         tip: String,
         label: String,
@@ -29,6 +31,7 @@ pub enum Source {
 }
 
 pub enum Operation {
+    Remote(super::remote::Operation),
     Switch(Entry),
     Create(String),
     Rename(Entry, String),
@@ -62,6 +65,7 @@ pub fn head(repo: &Path) -> String {
 pub fn list(repo: &Path, source: &Source) -> Result<Vec<Entry>> {
     let mut cmd = command(repo);
     match source {
+        Source::Remotes => return super::remote::list(repo),
         Source::Branches => {
             cmd.args(["for-each-ref", "--sort=refname", "--format=%(objectname)%00%(refname:strip=2)%00%(HEAD)%00%(objectname:short) %(subject)", "refs/heads/"]);
         }
@@ -111,6 +115,7 @@ pub fn list(repo: &Path, source: &Source) -> Result<Vec<Entry>> {
             };
             Ok(Entry {
                 commit,
+                remote: None,
                 name,
                 oid,
                 summary,
@@ -195,6 +200,7 @@ pub fn execute(repo: &Path, action: Operation) -> Result<String> {
     use Operation::*;
     let mut cmd = command(repo);
     let message = match action {
+        Remote(remote) => return super::remote::execute(repo, remote),
         Switch(entry) => {
             check_entry(repo, &entry, true)?;
             cmd.args([

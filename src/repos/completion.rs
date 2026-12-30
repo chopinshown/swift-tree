@@ -228,9 +228,18 @@ impl PathInput {
         }
     }
 
-    pub fn draw(&self, f: &mut Frame) {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn draw(&self, f: &mut Frame, cloning: bool) {
         let [top, body, bottom] = pointer::sections(f.area());
-        let header = Line::from(format!(" Open repository > {}▏", self.text));
+        let label = if cloning {
+            "Clone into new directory"
+        } else {
+            "Open repository"
+        };
+        let header = Line::from(format!(" {label} > {}▏", self.text));
         let scroll = header.width().saturating_sub(top.width as usize) as u16;
         f.render_widget(
             Paragraph::new(header).scroll((0, scroll)).black().on_cyan(),
@@ -264,7 +273,9 @@ impl PathInput {
             Paragraph::new(lines).block(Block::bordered().title(title)),
             body,
         );
-        let hint = if self.error.is_empty() {
+        let hint = if cloning && self.error.is_empty() {
+            " Tab complete parent · Enter clone into typed path · Esc cancel"
+        } else if self.error.is_empty() {
             " Tab complete · ↑/↓ select · Enter open · Ctrl+U clear · Esc cancel"
         } else {
             &self.error

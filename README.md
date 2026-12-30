@@ -46,6 +46,7 @@ gtui ~/Case/api ~/Case/client "../shared tools"
 | `Ctrl+O` | Open recent repositories from any view |
 | `o` or click the main header | List open and recent repositories with their full paths |
 | `n` | Open a local path from the main screen or repository list |
+| `c` in the repository list | Clone a repository and open the new worktree |
 | `1`–`9` | Switch directly to a numbered repository |
 | `Ctrl+W` | Close the active repository |
 | `w` in the repository list | Close the highlighted open repository |
@@ -59,6 +60,12 @@ The path prompt lists matching directories as you type. Press `Tab` to complete 
 For example, if `~/Case/` contains only one directory beginning with `swift`, type `~/Case/swift`, press `Tab`, then press `Enter`.
 
 Opening a subdirectory of an open worktree focuses that entry. Linked worktrees have separate entries. Switching refreshes both trees and restores the active pane, cursor paths, and expanded folders. Multi-selection marks clear when switching. Closing a repository leaves its files and Git index untouched. Closing the last repository exits Swiftree. Swiftree starts each session with only the repositories you open.
+
+### Clone a repository
+
+Press `Ctrl+O`, then `c`. Enter an SSH URL, HTTPS URL, or local Git path. In the second prompt, type a **new directory** for the clone. Use `Tab` to complete parent directories. Press `Enter` to clone and open it in this session. Existing destinations are left untouched.
+
+Swiftree uses Git’s configured authentication. Set up an SSH agent or Git credential helper before transferring data. Use URLs without embedded credentials. Interactive password prompts are disabled.
 
 ### Recent repositories
 
@@ -136,7 +143,7 @@ ls -dt "$(git rev-parse --git-dir)"/swiftree-discard-*
 
 To recover a file, copy it from the backup directory to its original relative path. Backups remain until you remove them. Files already deleted from the working tree have no contents to back up. Folder operations run in batches, so check both the working tree and the backup directory if an error occurs.
 
-## Branches, history, and stashes
+## Branches, remotes, history, and stashes
 
 Use `↑` / `↓`, `j` / `k`, `Shift+↑` / `Shift+↓`, or the mouse to select an entry. Press `Esc` to cancel input or go back.
 
@@ -149,6 +156,24 @@ Highlight a branch to see its commits on the right. The checked-out branch is ma
 - Press `Tab` or click a commit to focus history. Use `↑` / `↓` or `j` / `k` to update the changed-file tree and patch below it. Press `PgUp` to see the commit details above the patch.
 - Press `Tab` again to inspect individual files. Another `Tab` returns to the branch list. `Esc` moves back one level.
 - In the history pane, `Enter` zooms the preview. Only `Enter` in the branch list switches branches. Press `g` to open the full history view.
+
+### Remotes (`R`)
+
+Press **Shift+R** on the main screen. Select a remote heading to see its URL and the current branch’s upstream status. The `*` marks its upstream branch. Ahead/behind counts and remote branch history use local tracking refs. Press `f` to update them from the server.
+
+| Key | Action |
+| --- | --- |
+| `n` | Add a remote by name and URL, then use `f` to fetch branches |
+| `r` / `d` | Rename or remove the selected remote heading locally |
+| `f` | Fetch the selected remote without pruning or changing the checkout |
+| `p` | Pull into the current local branch, fast-forward only |
+| `P` | Push the current local branch without forcing |
+| `Enter` on a branch | Create and switch to a new local branch tracking the selected remote branch |
+| `Tab` / `g` | Inspect commits, changed files, and diffs or open the full log |
+
+For pull and push, select the remote heading or the matching branch. Swiftree uses the configured upstream branch on that remote, otherwise the current local branch name. A first push sets the upstream if none is configured. Review the direction and branch names, then press `y` to confirm or `Esc` to cancel. Divergent histories require manual reconciliation.
+
+Removing a remote deletes its local tracking refs and configuration. The repository on the server is unchanged. Browsing and automatic refresh never trigger a fetch.
 
 ### Commit history (`g`)
 

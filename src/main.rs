@@ -130,6 +130,16 @@ impl View {
                     let _ = send.send(Reply::Entries(source, result));
                 });
             }
+            Action::Run(browse::Operation::Remote(operation)) => {
+                self.writing = true;
+                self.status = operation.progress().into();
+                let repo = self.repo.clone();
+                thread::spawn(move || {
+                    let result = git::remote::execute(&repo, operation);
+                    let entries = git::remote::list(&repo);
+                    let _ = send.send(Reply::Remote(result, entries));
+                });
+            }
             Action::Run(operation) => {
                 self.browser = None;
                 self.writing = true;
@@ -354,6 +364,7 @@ impl View {
                 "Tab switch",
                 "/ find",
                 "c commit",
+                "R remotes",
                 "g log",
                 "o repos",
                 "x mark",
@@ -380,7 +391,7 @@ impl View {
             let guide = [
                 " o · n · 1–9   Repositories · Open path · Switch by number",
                 " Ctrl+W        Close repository (last one quits)",
-                " b · g · s     Local branches · Commit history · Stashes",
+                " b · R · g · s Branches · Remotes · History · Stashes",
                 " / or Ctrl+P   Find changed files in this view",
                 " ↑/↓ · Enter   Select a match and jump",
                 " Ctrl+O        Recent repositories from any view",
@@ -408,7 +419,13 @@ impl View {
             return;
         }
         if let Some(browser) = &self.browser {
-            return browser.draw(f, &self.repo_label, &self.head);
+            browser.draw(f, &self.repo_label, &self.head);
+            if !self.status.is_empty() {
+                let [_, _, bottom] = pointer::sections(f.area());
+                f.render_widget(ratatui::widgets::Clear, bottom);
+                f.render_widget(Paragraph::new(self.status.as_str()).yellow(), bottom);
+            }
+            return;
         }
         if let Some(finder) = &self.finder {
             return finder.draw(f);
@@ -490,6 +507,8 @@ enum Reply {
     List(Result<Vec<Item>>, Result<Vec<Item>>, String),
     Entries(Source, Result<Vec<browse::Entry>>),
     Operation(Result<String>),
+    Cloned(Result<PathBuf>),
+    Remote(Result<String>, Result<Vec<browse::Entry>>),
     Preview(u64, Diff),
     Write(Result<String>),
     Plan(Vec<Item>, Result<Vec<Item>>),
@@ -556,6 +575,7 @@ fn session(
     let mut jump = None;
     let mut watch = (!paths.is_empty()).then(|| refresh::Refresh::new(&v.repo));
     let mut auto_busy = false;
+    let mut cloning = false;
 
     loop {
         if refresh && !v.loading && !v.writing {
@@ -641,11 +661,42 @@ fn session(
                     match result {
                         Ok(rows) => {
                             let pos = v.browser.as_ref().map_or(0, |b| b.load_position(&source));
-                            v.browser = Some(Browser::new(source, rows, pos));
+                            let from_remotes = matches!(source, Source::History { .. })
+                                && v.browser.as_ref().is_some_and(Browser::is_remote_view);
+                            let mut browser = Browser::new(source, rows, pos);
+                            browser.from_remotes = from_remotes;
+                            v.browser = Some(browser);
                         }
                         Err(e) => {
                             v.browser = None;
                             v.status = e;
+                        }
+                    }
+                }
+                Reply::Remote(result, entries) => {
+                    v.writing = false;
+                    v.status = result.unwrap_or_else(|e| {
+                        e.lines()
+                            .next()
+                            .unwrap_or("Git operation failed")
+                            .to_owned()
+                    });
+                    if let (Some(browser), Ok(rows)) = (&mut v.browser, entries) {
+                        browser.refresh(&Source::Remotes, rows, &v.head);
+                    }
+                    v.selection = Selection::default();
+                    v.history.clear();
+                    refresh = true;
+                }
+                Reply::Cloned(result) => {
+                    v.writing = false;
+                    cloning = false;
+                    match result {
+                        Ok(path) => return Ok(repos::Action::Open(path)),
+                        Err(error) => {
+                            if let Some(menu) = &mut picker {
+                                menu.clone_failed(error);
+                            }
                         }
                     }
                 }
@@ -745,7 +796,12 @@ fn session(
                     if v.writing {
                         let [_, _, bottom] = pointer::sections(f.area());
                         f.render_widget(
-                            Paragraph::new(" Waiting for Git before switching · Esc back").yellow(),
+                            Paragraph::new(if cloning {
+                                " Cloning repository…"
+                            } else {
+                                " Waiting for Git before switching · Esc back"
+                            })
+                            .yellow(),
                             bottom,
                         );
                     }
@@ -822,6 +878,9 @@ fn session(
                             continue;
                         }
                     }
+                    if cloning {
+                        continue;
+                    }
                     // Handle this before any mode or text field can consume the key.
                     if key.code == K::Char('o') && key.modifiers == Mod::CONTROL {
                         picker
@@ -839,7 +898,21 @@ fn session(
                             if let Some(action) = menu.input(key, paths.len()) {
                                 return Ok(action);
                             }
+                            if let Some((url, destination)) = menu.clone_request.take() {
+                                v.writing = true;
+                                cloning = true;
+                                let send = tx.clone();
+                                thread::spawn(move || {
+                                    let _ = send.send(Reply::Cloned(git::remote::clone_into(
+                                        &url,
+                                        &destination,
+                                    )));
+                                });
+                            }
                         }
+                        continue;
+                    }
+                    if v.writing && v.browser.is_some() {
                         continue;
                     }
                     if v.help {
@@ -933,6 +1006,7 @@ fn session(
                             v.selection.replace(&v.active.rows)
                         }
                         K::Char('?') => v.help = true,
+                        K::Char('R') => v.browse(Action::Load(Source::Remotes), &tx),
                         K::Char('b') if key.modifiers.is_empty() => {
                             v.browse(Action::Load(Source::Branches), &tx)
                         }
@@ -1136,7 +1210,7 @@ fn main() -> Result<()> {
             println!("Swiftree {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         } else if options && (arg == "--help" || arg == "-h") {
-            println!("{APP_TITLE}\n{USAGE}\n       gtui --version | -V | --syntax-licenses\nOpen Git worktrees, defaulting to the current repository or the recent list.\nCtrl+O  recent repositories    n  open path    1-9  switch    Ctrl+W  close");
+            println!("{APP_TITLE}\n{USAGE}\n       gtui --version | -V | --syntax-licenses\nOpen Git worktrees, defaulting to the current repository or the recent list.\nCtrl+O  repositories (c to clone)    R  remotes    n  open path    Ctrl+W  close");
             return Ok(());
         } else if options && arg.as_encoded_bytes().starts_with(b"-") {
             return Err(format!(
